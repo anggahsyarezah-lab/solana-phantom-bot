@@ -72,6 +72,81 @@ BASE_SLIPPAGE_BPS = 400.0
 BASE_PRIORITY_FEE_SOL = 0.00005
 SKIM_PROFIT_SOL = 0.05
 SKIM_FRACTION = 0.30
+SIM_START_SOL = 0.5
+SIM_FEE_PCT = 0.01
+SIM_PRIORITY_SOL = 0.0002
+
+
+def sim_slippage_pct(nonce: str) -> float:
+    n = sum(ord(ch) for ch in str(nonce)) % 2001
+    return 1.5 + (n / 1000.0)
+
+
+def sim_buy_debit(amount_sol: float, slip_pct: float) -> float:
+    return float(amount_sol) * (1.0 + SIM_FEE_PCT + float(slip_pct) / 100.0) + SIM_PRIORITY_SOL
+
+
+def sim_sell_credit(gross_sol: float, slip_pct: float) -> float:
+    return max(0.0, float(gross_sol) * (1.0 - SIM_FEE_PCT - float(slip_pct) / 100.0) - SIM_PRIORITY_SOL)
+
+
+def new_ledger(mode: str) -> Dict[str, Any]:
+    start = SIM_START_SOL if mode == "sim" else 0.0
+    return {
+        "balance": start,
+        "positions": {},
+        "history": [],
+        "daily_key": day_utc7(),
+        "realized_today_sol": 0.0,
+        "daily_loss_sol": 0.0,
+        "wins": 0,
+        "losses": 0,
+        "total_trades": 0,
+        "best_trade_pct": 0.0,
+        "realized_pnl": 0.0,
+        "fees_paid": 0.0,
+        "gross_win": 0.0,
+        "gross_loss": 0.0,
+        "peak_equity": start,
+        "max_drawdown_pct": 0.0,
+        "consecutive_losses": 0,
+        "recent_outcomes": [],
+        "day_start_balance": start if mode == "sim" else 0.0,
+        "realized_since_skim": 0.0,
+    }
+
+
+def readiness_score(ledger: Dict[str, Any]) -> Dict[str, Any]:
+    trades = int(ledger.get("total_trades") or 0)
+    wins = int(ledger.get("wins") or 0)
+    win_rate = (wins / trades * 100.0) if trades else 0.0
+    gross_win = float(ledger.get("gross_win") or 0)
+    gross_loss = float(ledger.get("gross_loss") or 0)
+    if gross_loss > 0:
+        profit_factor = gross_win / gross_loss
+    elif gross_win > 0:
+        profit_factor = 99.0
+    else:
+        profit_factor = 0.0
+    net = float(ledger.get("realized_pnl") or 0)
+    dd = float(ledger.get("max_drawdown_pct") or 0)
+    fees = float(ledger.get("fees_paid") or 0)
+    if trades < 20 or net <= 0 or profit_factor < 1.05 or dd > 30:
+        label = "BELUM SIAP (Masih Uji Coba)"
+    elif trades >= 20 and win_rate >= 48 and profit_factor >= 1.2 and net > 0 and dd <= 20:
+        label = "SIAP UJI LIVE (Modal Kecil)"
+    else:
+        label = "CUKUP BAIK"
+    return {
+        "trades": trades,
+        "win_rate": round(win_rate, 1),
+        "profit_factor": round(profit_factor, 2),
+        "max_drawdown_pct": round(dd, 2),
+        "net_pnl_sol": round(net, 6),
+        "fee_impact_sol": round(fees, 6),
+        "label": label,
+        "note": "Hasil SIM setelah fee dan slippage. Ini bukan jaminan profit.",
+    }
 
 
 def autopilot_sizing(balance: float, size_mult: float = 1.0) -> Dict[str, Any]:
@@ -286,6 +361,17 @@ class AutoTrader:
         self.priority_fee_live = BASE_PRIORITY_FEE_SOL
         self.skip_logged: Set[str] = set()
         self.last_balance = 0.0
+        self.execution_mode = "sim"
+        self.ledgers = {"sim": new_ledger("sim"), "live": new_ledger("live")}
+        self.sim_balance = SIM_START_SOL
+        self.fees_paid = 0.0
+        self.gross_win = 0.0
+        self.gross_loss = 0.0
+        self.realized_pnl = 0.0
+        self.peak_equity = SIM_START_SOL
+        self.max_drawdown_pct = 0.0
+        self.creator_blocklist: Set[str] = set()
+        self._load_ledger("sim")
 
     def event(self, kind: str, text: str) -> None:
         self.log.appendleft({"t": time.time(), "kind": kind, "text": text})
@@ -303,11 +389,90 @@ class AutoTrader:
             self.day_start_balance = 0.0
 
     def status_label(self) -> str:
-        if not secrets_ready():
+        if self.execution_mode == "live" and not secrets_ready():
             return "NEEDS SECRETS"
-        if self.running and self.autopilot:
-            return "AUTO-PILOT: ACTIVE (24/7)"
-        return "PAUSED" if not self.running else "RUNNING"
+        if self.running and self.execution_mode == "sim":
+            return "AUTO-PILOT SIM · 24/7"
+        if self.running and self.execution_mode == "live":
+            return "AUTO-PILOT LIVE · 24/7"
+        return "PAUSED"
+
+    def _ledger_snapshot(self) -> Dict[str, Any]:
+        return {
+            "balance": self.sim_balance if self.execution_mode == "sim" else self.last_balance,
+            "positions": self.positions,
+            "history": self.history[-100:],
+            "daily_key": self.daily_key,
+            "realized_today_sol": self.realized_today_sol,
+            "daily_loss_sol": self.daily_loss_sol,
+            "wins": self.wins,
+            "losses": self.losses,
+            "total_trades": self.total_trades,
+            "best_trade_pct": self.best_trade_pct,
+            "realized_pnl": self.realized_pnl,
+            "fees_paid": self.fees_paid,
+            "gross_win": self.gross_win,
+            "gross_loss": self.gross_loss,
+            "peak_equity": self.peak_equity,
+            "max_drawdown_pct": self.max_drawdown_pct,
+            "consecutive_losses": self.consecutive_losses,
+            "recent_outcomes": list(self.recent_outcomes),
+            "day_start_balance": self.day_start_balance,
+            "realized_since_skim": self.realized_since_skim,
+        }
+
+    def _load_ledger(self, mode: str) -> None:
+        led = self.ledgers.get(mode) or new_ledger(mode)
+        self.ledgers[mode] = led
+        self.positions = led["positions"]
+        self.history = list(led.get("history") or [])
+        self.daily_key = led.get("daily_key") or day_utc7()
+        self.realized_today_sol = float(led.get("realized_today_sol") or 0)
+        self.daily_loss_sol = float(led.get("daily_loss_sol") or 0)
+        self.wins = int(led.get("wins") or 0)
+        self.losses = int(led.get("losses") or 0)
+        self.total_trades = int(led.get("total_trades") or 0)
+        self.best_trade_pct = float(led.get("best_trade_pct") or 0)
+        self.realized_pnl = float(led.get("realized_pnl") or 0)
+        self.fees_paid = float(led.get("fees_paid") or 0)
+        self.gross_win = float(led.get("gross_win") or 0)
+        self.gross_loss = float(led.get("gross_loss") or 0)
+        self.peak_equity = float(led.get("peak_equity") or 0)
+        self.max_drawdown_pct = float(led.get("max_drawdown_pct") or 0)
+        self.consecutive_losses = int(led.get("consecutive_losses") or 0)
+        self.recent_outcomes = deque((1 if int(x) else 0 for x in (led.get("recent_outcomes") or [])[-20:]), maxlen=20)
+        self.day_start_balance = float(led.get("day_start_balance") or 0)
+        self.realized_since_skim = float(led.get("realized_since_skim") or 0)
+        if mode == "sim":
+            self.sim_balance = float(led.get("balance") or SIM_START_SOL)
+
+    def switch_mode(self, mode: str) -> None:
+        if mode not in ("sim", "live"):
+            raise ValueError("mode must be sim or live")
+        self.ledgers[self.execution_mode] = self._ledger_snapshot()
+        self.execution_mode = mode
+        self._load_ledger(mode)
+        self.running = False
+        self.desired_running = False
+        self.event("ctrl", "Mode diganti ke SIM paper" if mode == "sim" else "Mode diganti ke LIVE. SIM tetap tersimpan terpisah.")
+
+    def reset_sim(self) -> None:
+        self.ledgers["sim"] = new_ledger("sim")
+        if self.execution_mode == "sim":
+            self._load_ledger("sim")
+            self.running = False
+            self.desired_running = False
+        self.event("ctrl", "SIM direset ke 0.500 SOL")
+
+    def mark_equity(self) -> None:
+        unreal = 0.0
+        for p in self.positions.values():
+            unreal += float(p.get("entry_sol") or 0) * float(p.get("pnl_pct") or 0) / 100.0
+        equity = (self.sim_balance if self.execution_mode == "sim" else self.last_balance) + unreal
+        self.peak_equity = max(self.peak_equity, equity)
+        if self.peak_equity > 0:
+            dd = (self.peak_equity - equity) / self.peak_equity * 100.0
+            self.max_drawdown_pct = max(self.max_drawdown_pct, dd)
 
     def rolling_win_rate(self) -> float:
         if not self.recent_outcomes:
@@ -413,6 +578,12 @@ class AutoTrader:
             "rug_ratio": self.rug_ratio,
             "slippage_bps_live": self.slippage_bps_live,
             "priority_fee_live": self.priority_fee_live,
+            "execution_mode": self.execution_mode,
+            "creator_blocklist": sorted(self.creator_blocklist),
+            "ledgers": {
+                "sim": self._ledger_snapshot() if self.execution_mode == "sim" else self.ledgers["sim"],
+                "live": self._ledger_snapshot() if self.execution_mode == "live" else self.ledgers["live"],
+            },
         }
 
     def restore(self, payload: Optional[Dict[str, Any]]) -> None:
@@ -454,6 +625,27 @@ class AutoTrader:
         self.rug_ratio = float(payload.get("rug_ratio") or 0)
         self.slippage_bps_live = float(payload.get("slippage_bps_live") or BASE_SLIPPAGE_BPS)
         self.priority_fee_live = float(payload.get("priority_fee_live") or BASE_PRIORITY_FEE_SOL)
+        self.creator_blocklist = set(payload.get("creator_blocklist") or [])
+        ledgers = payload.get("ledgers")
+        if isinstance(ledgers, dict) and isinstance(ledgers.get("sim"), dict) and isinstance(ledgers.get("live"), dict):
+            self.ledgers = {"sim": ledgers["sim"], "live": ledgers["live"]}
+            self.ledgers["sim"].setdefault("positions", {})
+            self.ledgers["live"].setdefault("positions", {})
+        else:
+            # Older saves were live-only. Keep that ledger isolated and start the owner in SIM.
+            live = new_ledger("live")
+            live["positions"] = self.positions
+            live["history"] = self.history
+            live["realized_today_sol"] = self.realized_today_sol
+            live["daily_loss_sol"] = self.daily_loss_sol
+            live["wins"] = self.wins
+            live["losses"] = self.losses
+            live["total_trades"] = self.total_trades
+            live["best_trade_pct"] = self.best_trade_pct
+            self.ledgers = {"sim": new_ledger("sim"), "live": live}
+        mode = str(payload.get("execution_mode") or "sim")
+        self.execution_mode = mode if mode in ("sim", "live") else "sim"
+        self._load_ledger(self.execution_mode)
         self.running = False
 
     def snapshot(self, sol_balance: Optional[float] = None) -> Dict[str, Any]:
@@ -503,13 +695,17 @@ class AutoTrader:
             "rug_ratio": round(self.rug_ratio, 3),
             "day_start_balance": round(self.day_start_balance, 6),
             "realized_since_skim": round(self.realized_since_skim, 6),
+            "execution_mode": self.execution_mode,
+            "sim_balance": round(self.sim_balance, 6),
+            "readiness": readiness_score(self.ledgers["sim"] if self.execution_mode != "sim" else self._ledger_snapshot()),
+            "creator_blocklist_count": len(self.creator_blocklist),
         }
 
     def buy_block(self, sol_balance: float) -> Optional[str]:
         self.roll_day()
         if not self.running:
             return "auto bot is paused"
-        if not secrets_ready():
+        if self.execution_mode == "live" and not secrets_ready():
             return "burner secrets are not configured"
         if time.time() < self.pause_until:
             return self.pause_reason or "consecutive-loss cooldown"
@@ -547,6 +743,8 @@ class AutoTrader:
         if mint in self.positions:
             return "already open"
         creator = str(row.get("creator") or "")
+        if creator and creator in self.creator_blocklist:
+            return "creator blocked"
         blocked = self.blocked_creators.get(creator)
         if creator and blocked and now - float(blocked) < float(self.config["creator_cooldown_sec"]):
             return "creator cooldown"
@@ -557,8 +755,19 @@ class AutoTrader:
         bonding = float(row.get("bonding_pct") or 0)
         if bonding < float(self.config["min_bonding_pct"]) or bonding > float(self.config["max_bonding_pct"]):
             return "bonding window"
-        if row.get("holder_warning") or row.get("sniper_risk"):
+        top10 = row.get("top10_holder_pct")
+        if row.get("holder_warning") or row.get("sniper_risk") or (top10 is not None and float(top10) >= 40.0):
             return "anti-rug flag"
+        samples = int(row.get("trade_samples") or 0)
+        if samples >= 4:
+            buys = float(row.get("buys") or 0)
+            sells = float(row.get("sells") or 0)
+            if buys / max(sells, 1.0) < 1.2:
+                return "weak buy pressure"
+            if int(row.get("unique_buyers") or 0) < 3:
+                return "few buyers"
+            if int(row.get("unique_buyers") or 0) < 4 and float(row.get("buyer_growth") or 0) <= 0:
+                return "buyers not growing"
         if mcap_sol < float(self.config["min_mcap_sol"]) or mcap_sol > float(self.config["max_mcap_sol"]):
             return "mcap window"
         item = self.watch.get(mint)
@@ -622,11 +831,23 @@ class AutoTrader:
             return
         frac = max(0.0, min(100.0, sold_pct)) / 100.0
         cost = float(p["entry_sol"]) * frac
+        if self.execution_mode == "sim":
+            slip = sim_slippage_pct(mint + reason)
+            gross = max(0.0, proceeds_sol)
+            credit = sim_sell_credit(gross, slip)
+            self.fees_paid += max(0.0, gross - credit)
+            self.sim_balance += credit
+            proceeds_sol = credit
         pnl = proceeds_sol - cost
         self.realized_today_sol += pnl
         pnl_pct = (pnl / cost * 100.0) if cost else 0.0
         self.total_trades += 1
         self.realized_since_skim += pnl
+        self.realized_pnl += pnl
+        if pnl >= 0:
+            self.gross_win += pnl
+        else:
+            self.gross_loss += abs(pnl)
         if pnl >= 0:
             self.wins += 1
             self.consecutive_losses = 0
@@ -644,8 +865,9 @@ class AutoTrader:
             p["entry_sol"] = float(p["entry_sol"]) * (1.0 - frac)
             p["token_amount"] = float(p.get("token_amount") or 0) * (1.0 - frac)
         self.event("sell", f"Jual ${p['symbol']}: {reason} · hasil {pnl:+.4f} SOL")
-        if pnl < 0 and ("Stop" in reason or "Rug" in reason):
+        if pnl < 0 and ("Stop" in reason or "Rug" in reason or "Hold" in reason):
             self.block_creator(str(p.get("creator") or ""))
+        self.mark_equity()
         if self.consecutive_losses >= int(self.config["consecutive_loss_limit"]):
             self.pause_until = time.time() + float(self.config["consecutive_loss_pause_sec"])
             self.pause_reason = "consecutive-loss cooldown"
@@ -667,3 +889,15 @@ class AutoTrader:
     def block_creator(self, creator: str) -> None:
         if creator:
             self.blocked_creators[creator] = time.time()
+            self.creator_blocklist.add(creator)
+
+    def apply_sim_buy(self, amount_sol: float, mint: str) -> float:
+        slip = sim_slippage_pct(mint)
+        debit = sim_buy_debit(amount_sol, slip)
+        if self.sim_balance < debit:
+            raise RuntimeError("sim balance too low")
+        self.sim_balance -= debit
+        fee = max(0.0, debit - amount_sol)
+        self.fees_paid += fee
+        self.realized_pnl -= fee
+        return debit

@@ -505,6 +505,25 @@ class Bot:
             return {"status": "ok", "risky": True, "flags": ["freeze authority active"]}
         return {"status": "ok", "risky": False, "flags": []}
 
+    def note_trade(self, mint: str, side: str, trader: str) -> None:
+        info = self.tokens.get(mint)
+        if not info:
+            return
+        row = info["row"]
+        row["trade_samples"] = int(row.get("trade_samples") or 0) + 1
+        if side == "buy":
+            row["buys"] = int(row.get("buys") or 0) + 1
+            buyers = info.setdefault("buyers", set())
+            before = len(buyers)
+            if trader:
+                buyers.add(trader)
+            row["unique_buyers"] = len(buyers)
+            row["buyer_growth"] = len(buyers) - before if trader else 0
+            if len(buyers) > before:
+                row["buyer_growth"] = 1
+        elif side == "sell":
+            row["sells"] = int(row.get("sells") or 0) + 1
+
     def handle_price(self, mint: str, price_sol: float, complete: bool = False,
                      bonding_pct: Optional[float] = None) -> None:
         info = self.tokens.get(mint)
@@ -853,6 +872,7 @@ async def live_feed_loop() -> None:
                             if px > 0:
                                 async with bot.lock:
                                     bot.handle_price(d["mint"], px, bonding_pct=bp)
+                                    bot.note_trade(d["mint"], str(d.get("txType")), str(d.get("traderPublicKey") or ""))
                         except (TypeError, ValueError):
                             pass
         except asyncio.CancelledError:
@@ -1187,12 +1207,20 @@ async def _build_unsigned_for(pubkey: str, action: str, mint: str, amount: Any, 
 
 
 async def _auto_sell(mint: str, pct: float, reason: str) -> None:
-    pk = burner_pubkey()
-    if not pk or mint not in auto.positions:
+    if mint not in auto.positions:
         return
     pos = auto.positions[mint]
-    sig = await _execute_swap("sell", mint, f"{pct:g}%", False)
     proceeds = float(pos["entry_sol"]) * (1.0 + float(pos.get("pnl_pct") or 0) / 100.0) * (pct / 100.0)
+    if auto.execution_mode == "sim":
+        auto.close_position(mint, proceeds, reason, pct)
+        auto.record_trade("sell", mint, str(pos.get("symbol") or "?"), "", proceeds, reason)
+        auto.event("tx", f"SIM jual ${pos.get('symbol')} tanpa transaksi on-chain")
+        persist_auto()
+        return
+    pk = burner_pubkey()
+    if not pk:
+        return
+    sig = await _execute_swap("sell", mint, f"{pct:g}%", False)
     auto.close_position(mint, proceeds, reason, pct)
     auto.record_trade("sell", mint, str(pos.get("symbol") or "?"), sig, proceeds, reason)
     auto.event("tx", f"sold via {sig[:8]}…")
@@ -1241,7 +1269,7 @@ async def auto_engine_loop() -> None:
         try:
             auto.roll_day()
             auto.last_heartbeat = time.time()
-            if int(auto.last_heartbeat) % 30 < 2:
+            if auto.execution_mode == "live" and int(auto.last_heartbeat) % 30 < 2:
                 await reconcile_auto_positions()
             persist_auto()
             # Always manage exits, even when buys are paused.
@@ -1251,17 +1279,23 @@ async def auto_engine_loop() -> None:
                 if price > 0:
                     auto.mark_price(mint, price)
                 signal = auto.exit_signal(mint)
-                if signal and secrets_ready():
+                if signal and (auto.execution_mode == "sim" or secrets_ready()):
                     try:
                         await _auto_sell(mint, float(signal["pct"]), str(signal["reason"]))
                     except Exception as e:
                         auto.last_error = type(e).__name__
                         auto.event("error", f"exit failed for ${pos.get('symbol')}: {type(e).__name__}")
-            sol = await _burner_sol() if secrets_ready() else 0.0
+            if auto.execution_mode == "sim":
+                sol = auto.sim_balance
+            else:
+                sol = await _burner_sol() if secrets_ready() else 0.0
             auto.refresh_autopilot(sol, feed_rug_ratio())
-            if auto.running and secrets_ready():
+            auto.mark_equity()
+            if auto.execution_mode == "live" and auto.running and secrets_ready():
                 await maybe_skim_profit(sol)
-            if not auto.running or not secrets_ready():
+            if not auto.running:
+                continue
+            if auto.execution_mode == "live" and not secrets_ready():
                 continue
             block = auto.buy_block(sol)
             if block:
@@ -1276,6 +1310,12 @@ async def auto_engine_loop() -> None:
                     row = dict(info["row"])
                     row["bonding_pct"] = info.get("bonding_pct", row.get("bonding_pct") or 0)
                     row["creator"] = row.get("creator") or getattr(info.get("ti"), "creator", "")
+                    row["top10_holder_pct"] = row.get("top10_holder_pct")
+                    row["trade_samples"] = row.get("trade_samples") or 0
+                    row["buys"] = row.get("buys") or 0
+                    row["sells"] = row.get("sells") or 0
+                    row["unique_buyers"] = row.get("unique_buyers") or 0
+                    row["buyer_growth"] = row.get("buyer_growth") or 0
                     price = float(info.get("price_sol") or 0)
                     mcap = float(info.get("mcap_sol") or 0)
                     if row.get("verdict") == "PASSED" and price > 0:
@@ -1293,10 +1333,16 @@ async def auto_engine_loop() -> None:
                 amount = float(auto.config["buy_amount_ceiling_sol"])
             if amount < 0.005:
                 continue
-            sig = await _execute_swap("buy", mint, amount, True)
-            auto.open_position(mint, str(row.get("symbol") or "?"), amount, price, 0.0, str(row.get("creator") or ""))
-            auto.record_trade("buy", mint, str(row.get("symbol") or "?"), sig, amount, "entry")
-            auto.event("tx", f"bought via {sig[:8]}…")
+            if auto.execution_mode == "sim":
+                auto.apply_sim_buy(amount, mint)
+                auto.open_position(mint, str(row.get("symbol") or "?"), amount, price, 0.0, str(row.get("creator") or ""))
+                auto.record_trade("buy", mint, str(row.get("symbol") or "?"), "", amount, "sim entry")
+                auto.event("tx", f"SIM beli ${row.get('symbol')} {amount:.4f} SOL, fee dan slippage sudah dipotong")
+            else:
+                sig = await _execute_swap("buy", mint, amount, True)
+                auto.open_position(mint, str(row.get("symbol") or "?"), amount, price, 0.0, str(row.get("creator") or ""))
+                auto.record_trade("buy", mint, str(row.get("symbol") or "?"), sig, amount, "entry")
+                auto.event("tx", f"bought via {sig[:8]}…")
             persist_auto()
         except Exception as e:
             auto.last_error = type(e).__name__
@@ -1308,10 +1354,12 @@ async def lifespan(app: FastAPI):
     bot.event("feed", "ApexPump started (SIM paper trading; Phantom swaps are signed only in Phantom)")
     try:
         auto.restore(load_state())
-        await reconcile_auto_positions()
+        if auto.execution_mode == "live":
+            await reconcile_auto_positions()
         auto.roll_day()
         loss_breached = auto.daily_loss_sol >= float(auto.config["daily_loss_limit_sol"])
-        if auto.desired_running and secrets_ready() and not loss_breached:
+        can_run = auto.execution_mode == "sim" or secrets_ready()
+        if auto.desired_running and can_run and not loss_breached:
             auto.running = True
             if not auto.started_at:
                 auto.started_at = time.time()
@@ -2160,7 +2208,9 @@ async def api_auto_status(request: Request):
     if limited:
         return limited
     sol = None
-    if burner_pubkey():
+    if auto.execution_mode == "sim":
+        sol = auto.sim_balance
+    elif burner_pubkey():
         try:
             sol = await _burner_sol()
         except Exception:
@@ -2202,7 +2252,7 @@ async def api_auto_start(request: Request):
     limited = _check_rate(request, "auto", 10, 6)
     if limited:
         return limited
-    if not secrets_ready():
+    if auto.execution_mode == "live" and not secrets_ready():
         return JSONResponse({"ok": False, "error": "burner secrets are not configured", "status": "NEEDS SECRETS"},
                             status_code=409)
     auto.running = True
@@ -2212,6 +2262,48 @@ async def api_auto_start(request: Request):
     auto.event("ctrl", "AUTO-PILOT STARTED" if auto.autopilot else "AUTO BOT STARTED")
     persist_auto()
     return {"ok": True, "status": auto.status_label(), "running": True}
+
+
+@app.post("/api/auto/mode")
+async def api_auto_mode(request: Request):
+    wallet, err = _require_owner(request)
+    if err:
+        return err
+    limited = _check_rate(request, "auto", 8, 6)
+    if limited:
+        return limited
+    body = await _json_body(request)
+    mode = str(body.get("mode") or "")
+    if mode not in ("sim", "live"):
+        return JSONResponse({"ok": False, "error": "mode must be sim or live"}, status_code=400)
+    if mode == "live":
+        if not body.get("confirm"):
+            return JSONResponse({"ok": False, "error": "live mode requires explicit confirmation"}, status_code=400)
+        if not secrets_ready():
+            return JSONResponse({"ok": False, "error": "burner secrets are not configured"}, status_code=409)
+        try:
+            bal = await _burner_sol()
+        except Exception:
+            return JSONResponse({"ok": False, "error": "could not read burner SOL"}, status_code=502)
+        need = float(auto.config["min_sol_reserve"]) + 0.005
+        if bal < need:
+            return JSONResponse({"ok": False, "error": "burner SOL is below reserve"}, status_code=409)
+    auto.switch_mode(mode)
+    persist_auto()
+    return {"ok": True, "execution_mode": auto.execution_mode, "status": auto.status_label(), "running": False}
+
+
+@app.post("/api/auto/sim/reset")
+async def api_auto_sim_reset(request: Request):
+    wallet, err = _require_owner(request)
+    if err:
+        return err
+    limited = _check_rate(request, "auto", 6, 4)
+    if limited:
+        return limited
+    auto.reset_sim()
+    persist_auto()
+    return {"ok": True, "sim_balance": auto.sim_balance, "execution_mode": auto.execution_mode}
 
 
 @app.post("/api/auto/stop")

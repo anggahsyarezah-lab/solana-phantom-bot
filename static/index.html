@@ -277,9 +277,21 @@
   <!-- Auto bot -->
   <section class="auto" id="autoPanel">
     <div class="feedhead"><h3>AUTO BOT</h3><span id="autoStatus">PAUSED</span></div>
-    <div class="autorow" style="margin-top:8px"><span class="pill sim" id="autoRegime">NORMAL</span></div>
+    <div class="autorow" style="margin-top:8px">
+      <button class="g" id="modeSim">SIM (PAPER)</button>
+      <button id="modeLive">LIVE (REAL SOL)</button>
+      <span class="pill sim" id="autoModeBadge">SIM (PAPER)</span>
+      <span class="pill sim" id="autoRegime">NORMAL</span>
+    </div>
     <div class="meta" id="autoMeta">uptime — • heartbeat —</div>
     <div class="genbox" id="autoPilotCard"><div class="label">LIVE AUTO-PILOT PARAMETERS</div><div id="autoPilotSummary">Bot otomatis mengatur: ukuran dari saldo burner · Max posisi mengikuti saldo · Regime: NORMAL · TP +40%/+120% · Trailing 15% · SL -20%</div></div>
+    <div class="genbox" id="readyCard">
+      <div class="label">LIVE READINESS</div>
+      <div id="readyBadge">BELUM SIAP (Masih Uji Coba)</div>
+      <div class="meta" id="readyMeta">SIM trades 0 · win rate 0% · profit factor 0 · max DD 0% · net 0 SOL · fee impact 0 SOL</div>
+      <div class="meta" id="readyNote">Hasil SIM setelah fee dan slippage. Ini bukan jaminan profit.</div>
+      <div class="autorow"><button id="resetSim">Reset SIM (0.5 SOL)</button></div>
+    </div>
     <div class="autogrid" style="margin-top:8px">
       <div class="box"><span>WIN RATE</span><b class="mono" id="autoWin">0%</b></div>
       <div class="box"><span>AUTO TRADES</span><b class="mono" id="autoTrades">0</b></div>
@@ -1013,6 +1025,14 @@ async function loadAuto(){
   $("autoStatus").textContent = d.status || "PAUSED";
   $("autoStatus").style.color = d.running ? "#00ff88" : "";
   $("autoRegime").textContent = d.regime || "NORMAL";
+  const mode = d.execution_mode || "sim";
+  $("autoModeBadge").textContent = mode === "live" ? "LIVE (REAL SOL)" : "SIM (PAPER)";
+  $("autoModeBadge").className = mode === "live" ? "pill live" : "pill sim";
+  $("readyCard").style.display = mode === "sim" ? "" : "none";
+  const ready = d.readiness || {};
+  $("readyBadge").textContent = ready.label || "BELUM SIAP (Masih Uji Coba)";
+  $("readyMeta").textContent = "SIM trades " + (ready.trades || 0) + " · win rate " + (ready.win_rate || 0) + "% · profit factor " + (ready.profit_factor || 0) + " · max DD " + (ready.max_drawdown_pct || 0) + "% · net " + Number(ready.net_pnl_sol || 0).toFixed(4) + " SOL · fee impact " + Number(ready.fee_impact_sol || 0).toFixed(4) + " SOL";
+  $("readyNote").textContent = ready.note || "Hasil SIM setelah fee dan slippage. Ini bukan jaminan profit.";
   $("autoPilotSummary").textContent = d.pilot_summary || "Bot mengatur ukuran trade, filter, dan exit secara otomatis.";
   if ($("autoPilotOn")) $("autoPilotOn").checked = d.autopilot !== false;
   if ($("autoSkimOn")) $("autoSkimOn").checked = d.auto_skim_profit !== false;
@@ -1027,6 +1047,7 @@ async function loadAuto(){
   $("autoBurner").textContent = d.burner_pubkey ? short(d.burner_pubkey) : "needs secrets";
   $("autoBurner").title = d.burner_pubkey || "";
   $("autoSol").textContent = d.sol_balance==null ? "—" : Number(d.sol_balance).toFixed(4);
+  $("autoSol").previousElementSibling && ($("autoSol").previousElementSibling.textContent = mode === "sim" ? "SIM SOL" : "BURNER SOL");
   $("autoPnl").textContent = Number(d.realized_today_sol||0).toFixed(4) + " SOL";
   $("autoLoss").textContent = Number(d.daily_loss_sol||0).toFixed(4) + " SOL";
   const c = d.config || {};
@@ -1056,6 +1077,14 @@ $("autoCopy").onclick = async () => {
   try{ await navigator.clipboard.writeText(pk); toast("Burner address copied"); }catch(e){ toast(pk); }
 };
 $("autoStart").onclick = async () => { const r = await post("/api/auto/start"); toast(r.ok ? "Auto-Pilot started" : ((r.data&&r.data.error)||"start failed")); loadAuto(); };
+$("modeSim").onclick = async () => { const r = await post("/api/auto/mode", { mode: "sim" }); toast(r.ok ? "SIM mode" : ((r.data&&r.data.error)||"mode failed")); loadAuto(); };
+$("modeLive").onclick = async () => {
+  if (!confirm("Switch to LIVE real SOL? SIM positions stay isolated. This can spend burner SOL.")) return;
+  const r = await post("/api/auto/mode", { mode: "live", confirm: true });
+  toast(r.ok ? "LIVE mode ready. Tap Start Auto-Pilot." : ((r.data&&r.data.error)||"live switch failed"));
+  loadAuto();
+};
+$("resetSim").onclick = async () => { if (!confirm("Reset SIM balance to 0.5 SOL and clear SIM trades?")) return; const r = await post("/api/auto/sim/reset", {}); toast(r.ok ? "SIM reset" : "reset failed"); loadAuto(); };
 $("autoStop").onclick = async () => { const r = await post("/api/auto/stop"); toast(r.ok ? "AUTO BOT paused" : "stop failed"); loadAuto(); };
 $("autoPanic").onclick = async () => { if (!confirm("Panic sell all burner positions?")) return; const r = await post("/api/auto/panic"); toast(r.ok ? "Panic sell sent" : "panic failed"); loadAuto(); };
 $("autoWithdraw").onclick = async () => { if (!confirm("Withdraw burner SOL to your main Phantom wallet?")) return; const r = await post("/api/auto/withdraw", {}); toast(r.ok ? "Withdraw sent" : ((r.data&&r.data.error)||"withdraw failed")); loadAuto(); };

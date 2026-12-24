@@ -9,7 +9,16 @@ from pathlib import Path
 from unittest import mock
 
 import auto_store
-from auto_trader import AutoTrader, autopilot_sizing, choose_regime, skim_amount
+from auto_trader import (
+    AutoTrader,
+    autopilot_sizing,
+    choose_regime,
+    readiness_score,
+    sim_buy_debit,
+    sim_sell_credit,
+    sim_slippage_pct,
+    skim_amount,
+)
 
 
 class AutoEngineTest(unittest.TestCase):
@@ -131,6 +140,60 @@ class AutoEngineTest(unittest.TestCase):
         restored = AutoTrader()
         restored.restore(auto_store.load_state())
         self.assertFalse(restored.autopilot)
+
+    def test_sim_and_live_ledgers_stay_isolated(self) -> None:
+        bot = AutoTrader()
+        self.assertEqual(bot.execution_mode, "sim")
+        bot.open_position("SimMint111111111111111111111111111111", "SIM", 0.02, 1.0, 1)
+        bot.switch_mode("live")
+        self.assertEqual(bot.execution_mode, "live")
+        self.assertEqual(bot.positions, {})
+        bot.open_position("LiveMint11111111111111111111111111111", "LIVE", 0.03, 1.0, 1)
+        bot.switch_mode("sim")
+        self.assertIn("SimMint111111111111111111111111111111", bot.positions)
+        self.assertNotIn("LiveMint11111111111111111111111111111", bot.positions)
+        auto_store.save_state(bot.persist_payload())
+        restored = AutoTrader()
+        restored.restore(auto_store.load_state())
+        self.assertEqual(restored.execution_mode, "sim")
+        self.assertIn("SimMint111111111111111111111111111111", restored.positions)
+        restored.switch_mode("live")
+        self.assertIn("LiveMint11111111111111111111111111111", restored.positions)
+
+    def test_sim_fees_and_slippage_reduce_proceeds(self) -> None:
+        slip = sim_slippage_pct("abc")
+        self.assertGreaterEqual(slip, 1.5)
+        self.assertLessEqual(slip, 3.5)
+        debit = sim_buy_debit(0.02, slip)
+        self.assertGreater(debit, 0.02)
+        credit = sim_sell_credit(0.02, slip)
+        self.assertLess(credit, 0.02)
+        bot = AutoTrader()
+        before = bot.sim_balance
+        bot.apply_sim_buy(0.02, "MintFee111111111111111111111111111111")
+        self.assertLess(bot.sim_balance, before - 0.02)
+        bot.open_position("MintFee111111111111111111111111111111", "FEE", 0.02, 1.0, 1)
+        bot.close_position("MintFee111111111111111111111111111111", 0.02, "Manual", 100.0)
+        self.assertLess(bot.sim_balance, before)
+        self.assertGreater(bot.fees_paid, 0)
+
+    def test_creator_blocklist_persists(self) -> None:
+        bot = AutoTrader()
+        bot.block_creator("BadCreator111")
+        auto_store.save_state(bot.persist_payload())
+        restored = AutoTrader()
+        restored.restore(auto_store.load_state())
+        self.assertIn("BadCreator111", restored.creator_blocklist)
+        reason = restored.entry_ready("MintX", {"creator": "BadCreator111", "verdict": "PASSED", "score": 99, "bonding_pct": 20}, 1.0, 30)
+        self.assertEqual(reason, "creator blocked")
+
+    def test_readiness_never_ready_without_sample(self) -> None:
+        early = readiness_score({"total_trades": 4, "wins": 4, "gross_win": 0.2, "gross_loss": 0.01, "realized_pnl": 0.19, "max_drawdown_pct": 2, "fees_paid": 0.01})
+        self.assertEqual(early["label"], "BELUM SIAP (Masih Uji Coba)")
+        ready = readiness_score({"total_trades": 24, "wins": 14, "gross_win": 0.30, "gross_loss": 0.20, "realized_pnl": 0.10, "max_drawdown_pct": 12, "fees_paid": 0.04})
+        self.assertEqual(ready["label"], "SIAP UJI LIVE (Modal Kecil)")
+        mid = readiness_score({"total_trades": 22, "wins": 10, "gross_win": 0.12, "gross_loss": 0.11, "realized_pnl": 0.01, "max_drawdown_pct": 18, "fees_paid": 0.03})
+        self.assertEqual(mid["label"], "CUKUP BAIK")
 
     def test_stop_clears_desired_running(self) -> None:
         bot = AutoTrader()
