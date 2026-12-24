@@ -162,10 +162,27 @@
   .switch.on i{left:23px}
   .toast{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(90px + var(--safe-b));background:#111;border:1px solid #2a2a2a;
     color:#fff;padding:9px 14px;border-radius:10px;font-size:12px;z-index:60;display:none;max-width:90vw}
+  .alertbar{display:none;position:sticky;top:0;z-index:40;background:#1a0508;border-bottom:1px solid var(--red);padding:10px 16px}
+  .alertbar.show{display:block}
+  .alertbar.tp{background:#04140c;border-bottom-color:var(--green)}
+  .alertbar b{display:block;font-size:13px}
+  .alertbar button{margin-top:8px;background:var(--green);color:#000;font-weight:800;border-radius:8px;padding:8px 12px}
+  .port{margin-top:18px;border-top:1px solid var(--line);padding-top:14px}
+  .port h3{margin:0 0 8px;font-size:12px;letter-spacing:2px}
+  .prow{border:1px solid var(--line);border-radius:10px;padding:10px;margin-bottom:8px;background:var(--card)}
+  .prow .top{padding:0}
+  .qsell{display:flex;gap:6px;margin-top:8px}
+  .qsell button{flex:1;border:1px solid rgba(255,59,92,.5);color:var(--red);border-radius:8px;padding:7px 0;font-size:11px;font-weight:800}
+  .riskban{display:none;margin-top:10px;border:1px solid var(--red);color:var(--red);border-radius:8px;padding:8px;font-size:12px}
+  .riskban.show{display:block}
+  .badge{font-size:10px;border:1px solid #333;border-radius:6px;padding:2px 6px;margin-left:4px;color:#bbb}
+  .badge.warn{border-color:rgba(255,194,71,.5);color:var(--amber)}
+  .badge.bad{border-color:rgba(255,59,92,.5);color:var(--red)}
   @media (min-width:700px){ .big{font-size:60px} canvas#chart{height:230px} }
 </style>
 </head>
 <body>
+<div class="alertbar" id="tpslBanner"><b id="tpslText">TP/SL alert</b><button id="tpslSell">1-Tap Sell 100%</button></div>
 <div class="app">
   <!-- Top bar -->
   <div class="top">
@@ -228,6 +245,13 @@
       </div>
     </div>
     <div class="txmsg" id="txMsg"></div>
+    <div class="riskban" id="riskBanner"></div>
+  </section>
+
+  <!-- Live portfolio -->
+  <section class="port" id="livePort">
+    <div class="feedhead"><h3>LIVE PORTFOLIO</h3><span id="portMeta">sign in to load on-chain holdings</span></div>
+    <div id="portList"><div class="empty">Connect Phantom to see real SPL balances.</div></div>
   </section>
 
   <!-- Live feed -->
@@ -281,6 +305,12 @@
   <div class="setrow"><span>SIM take profit %</span><input type="number" id="setTP" step="1"></div>
   <div class="setrow"><span>SIM stop loss %</span><input type="number" id="setSL" step="1"></div>
   <div class="setrow"><span>Phantom slippage %</span><input type="number" id="setSlip" step="1" min="1" max="90"></div>
+  <div class="setrow"><span>Live TP %</span><input type="number" id="setLiveTP" step="1" min="1"></div>
+  <div class="setrow"><span>Live SL %</span><input type="number" id="setLiveSL" step="1" min="1" max="99"></div>
+  <div class="setrow"><span>Sound alert</span><div class="switch" id="setSound"><i></i></div></div>
+  <div class="setrow"><span>Priority fee (SOL)</span><input type="number" id="setPrio" step="0.0001" min="0"></div>
+  <div class="setrow"><span>Max SOL per trade</span><input type="number" id="setMaxSol" step="0.01" min="0.001"></div>
+  <div class="setrow"><span>Daily live loss limit (SOL)</span><input type="number" id="setDayLoss" step="0.01" min="0.001"></div>
   <div class="warn"><b>7/7 checks:</b> 1 Dev Buy Limit • 2 Liquidity / SOL Reserve • 3 Bonding Curve Window • 4 Not Mayhem Mode • 5 Creator / Serial Dev • 6 Clean Metadata / Anti-Spam • 7 GoPlus / Token Risk.<br>
   Phantom: aplikasi ini tidak pernah meminta private key / seed phrase. Semua transaksi ditandatangani di dalam Phantom.</div>
   <div class="sheetbtns"><button id="setClose">Close</button><button class="g" id="setSave">Save</button></div>
@@ -406,6 +436,11 @@ function renderFeed(feed){
     } else if (r.verdict === "WAITING"){
       desc = "waiting traction • bonding " + (r.bonding_pct||0).toFixed(1) + "% • " + r.passed_checks + "/7";
     } else { desc = "checking…"; }
+    const badges = [];
+    if (r.dex_status) badges.push('<span class="badge">'+esc(r.dex_status)+'</span>');
+    if (r.top10_holder_pct!=null) badges.push('<span class="badge'+(r.holder_warning?" warn":"")+'">top10 '+Number(r.top10_holder_pct).toFixed(0)+'%</span>');
+    if (r.sniper_risk) badges.push('<span class="badge bad">sniper risk</span>');
+    if (badges.length) desc += " " + badges.join("");
     return '<div class="card '+cls+(r.mint===activeMint?" active":"")+'" data-mint="'+esc(r.mint)+'">' +
       '<div class="kind">'+kind+'</div><div class="cinfo"><div class="s">$'+esc(r.symbol||"?")+' <span class="muted" style="font-weight:500;font-size:11px">'+esc(r.name||"")+'</span></div>' +
       '<div class="r">'+desc+' • '+ageTxt(r.age_sec)+'</div></div>'+tag+'</div>';
@@ -555,13 +590,18 @@ $("summaryModal").addEventListener("click", (e) => { if (e.target === $("summary
 
 // ---------------------------------------------------------------- settings
 function sw(id, on){ $(id).className = "switch" + (on ? " on" : ""); $(id).dataset.on = on ? "1" : "0"; }
-["setWait","setMayhem","setSerial","setGoplus"].forEach(id => $(id).onclick = () => sw(id, $(id).dataset.on !== "1"));
+["setWait","setMayhem","setSerial","setGoplus","setSound"].forEach(id => $(id).onclick = () => sw(id, $(id).dataset.on !== "1"));
 $("btnSettings").onclick = async () => {
   if (!(await ensureSignedIn())) { toast("Connect Phantom dulu untuk mengubah settings"); return; }
   const f = (state.data && state.data.filters) || {}, p = (state.data && state.data.paper && state.data.paper.settings) || {};
   sw("setWait", !!f.wait_for_traction); sw("setMayhem", !!f.reject_mayhem_mode); sw("setSerial", !!f.serial_dev_hard_reject); sw("setGoplus", !!f.goplus_enabled);
   $("setMinBond").value = f.min_bonding_pct; $("setMaxBond").value = f.max_bonding_pct; $("setDev").value = f.max_dev_buy_pct;
   $("setTP").value = p.take_profit_pct; $("setSL").value = p.stop_loss_pct; $("setSlip").value = state.slippage;
+  const live = await api("/api/live/settings");
+  const ls = (live.data && live.data.settings) || {};
+  $("setLiveTP").value = ls.tp_pct ?? 50; $("setLiveSL").value = ls.sl_pct ?? 25;
+  $("setPrio").value = ls.priority_fee_sol ?? 0.0001; $("setMaxSol").value = ls.max_sol_per_trade ?? 0.05;
+  $("setDayLoss").value = ls.daily_loss_limit_sol ?? 0.2; sw("setSound", !!ls.sound_alert);
   $("settingsModal").classList.add("show");
 };
 $("setClose").onclick = () => $("settingsModal").classList.remove("show");
@@ -574,7 +614,11 @@ $("setSave").onclick = async () => {
   const sl = parseFloat($("setSlip").value); if (sl > 0){ state.slippage = sl; localStorage.setItem("apx_slip", String(sl)); }
   if (!(await ensureSignedIn())) { toast("Connect Phantom dulu"); return; }
   const r = await post("/api/settings", body);
-  toast(r.ok ? "Settings saved" : "Settings error");
+  const liveBody = { tp_pct: $("setLiveTP").value, sl_pct: $("setLiveSL").value, sound_alert: $("setSound").dataset.on === "1",
+    slippage_pct: $("setSlip").value, priority_fee_sol: $("setPrio").value, max_sol_per_trade: $("setMaxSol").value,
+    daily_loss_limit_sol: $("setDayLoss").value };
+  const lr = await post("/api/live/settings", liveBody);
+  toast(r.ok && lr.ok ? "Settings saved" : "Settings error");
   $("settingsModal").classList.remove("show"); poll2();
 };
 
@@ -629,6 +673,7 @@ async function connectPhantom(){
     setMode("PHANTOM");
     if (!(await ensureSignedIn())) return;
     await fetchBalance();
+    loadPortfolio();
     toast("Phantom connected: " + short(state.phantom.pubkey));
   }catch(e){ toast("Koneksi Phantom dibatalkan / gagal"); }
 }
@@ -650,6 +695,7 @@ function initPhantom(){
       const me = await api("/api/auth/me");
       if (!(me.ok && me.data && me.data.authenticated)) await ensureSignedIn();
       await fetchBalance();
+      loadPortfolio();
     }).catch(() => {});
   }
   refreshWalletBtn();
@@ -685,6 +731,15 @@ async function phantomSwap(action){
       const d = (r.data && (r.data.error + (r.data.details ? " — " + r.data.details.join(" | ") : ""))) || ("HTTP " + r.status);
       txMsg('<span class="red">Gagal membuat transaksi: ' + esc(d) + '</span>'); return;
     }
+    txMsg("Simulating unsigned transaction…");
+    const sim = await post("/api/live/simulate", { transaction: r.data.transaction });
+    if (sim.ok && sim.data && sim.data.success === false){
+      txMsg('<span class="red">Simulation predicts failure: ' + esc(JSON.stringify(sim.data.err)) + '. Approve was not opened, so a failed tx should not burn extra fees from this screen.</span>');
+      return;
+    }
+    if (!sim.ok){
+      if (!confirm("Simulation unavailable. Continue to Phantom Approve?")) return;
+    }
     const bytes = b64ToBytes(r.data.transaction);
     let tx;
     try { tx = window.solanaWeb3.VersionedTransaction.deserialize(bytes); }
@@ -696,7 +751,8 @@ async function phantomSwap(action){
     txMsg('<span class="green">' + action.toUpperCase() + ' $' + esc(t.symbol) + ' terkirim via ' + esc(r.data.source) + '.</span> ' +
           '<a target="_blank" rel="noopener" href="https://solscan.io/tx/' + encodeURIComponent(sig) + '">Lihat di Solscan: ' + esc(short(sig)) + '</a>');
     post("/api/phantom/log", { signature: sig, action: action, mint: t.mint, symbol: t.symbol });
-    setTimeout(fetchBalance, 4000);
+    post("/api/live/fill", { mint: t.mint, action: action, solAmount: action === "buy" ? state.buyAmt : 0, tokenAmount: 0 });
+    setTimeout(() => { fetchBalance(); loadPortfolio(); }, 4000);
   }catch(e){
     const m = (e && (e.message || e.toString())) || "unknown error";
     txMsg('<span class="red">Transaksi dibatalkan / gagal: ' + esc(m) + '</span>');
@@ -706,6 +762,83 @@ async function phantomSwap(action){
 }
 $("btnBuyPh").onclick = () => phantomSwap("buy");
 $("btnSellPh").onclick = () => phantomSwap("sell");
+
+function beep(){
+  try{
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    const o = ctx.createOscillator(); const g = ctx.createGain();
+    o.frequency.value = 880; o.connect(g); g.connect(ctx.destination);
+    g.gain.value = 0.05; o.start(); setTimeout(() => { o.stop(); ctx.close(); }, 180);
+  }catch(e){}
+}
+let lastAlertKey = "";
+async function loadPortfolio(){
+  if (!state.phantom.pubkey){ $("portList").innerHTML = '<div class="empty">Connect Phantom to see real SPL balances.</div>'; return; }
+  if (!(await ensureSignedIn())) return;
+  const r = await api("/api/live/portfolio");
+  if (!r.ok || !r.data || !r.data.ok){
+    $("portMeta").textContent = (r.data && r.data.error) || "portfolio unavailable";
+    return;
+  }
+  const d = r.data;
+  $("portMeta").textContent = (d.sol||0).toFixed(4) + " SOL • total " + (d.total_sol||0).toFixed(4) + " SOL";
+  const ban = $("riskBanner");
+  if (d.buy_blocked){ ban.textContent = d.buy_blocked + " — SELL remains available."; ban.classList.add("show"); $("btnBuyPh").disabled = true; }
+  else { ban.classList.remove("show"); }
+  const rows = d.tokens || [];
+  $("portList").innerHTML = rows.length ? rows.map(t => {
+    const pnl = t.pnl_pct==null ? "—" : ((t.pnl_pct>=0?"+":"") + t.pnl_pct.toFixed(1) + "%");
+    const cls = t.pnl_pct==null ? "muted" : (t.pnl_pct>=0 ? "green" : "red");
+    return '<div class="prow"><div class="top"><b>$'+esc(t.symbol)+'</b><span class="mono">'+Number(t.amount||0).toPrecision(4)+'</span></div>' +
+      '<div class="meta">'+esc(t.dex_status||"")+' • '+(t.value_sol||0).toFixed(4)+' SOL • <span class="'+cls+'">'+pnl+'</span></div>' +
+      '<div class="qsell"><button data-mint="'+esc(t.mint)+'" data-sym="'+esc(t.symbol)+'" data-pct="25%">Sell 25%</button>' +
+      '<button data-mint="'+esc(t.mint)+'" data-sym="'+esc(t.symbol)+'" data-pct="50%">Sell 50%</button>' +
+      '<button data-mint="'+esc(t.mint)+'" data-sym="'+esc(t.symbol)+'" data-pct="100%">Sell 100%</button></div></div>';
+  }).join("") : '<div class="empty">No non-zero SPL tokens in this wallet.</div>';
+  const alert = (d.alerts||[])[0];
+  const bar = $("tpslBanner");
+  if (alert){
+    bar.classList.add("show"); bar.classList.toggle("tp", alert.kind==="TP");
+    $("tpslText").textContent = alert.kind + " $" + alert.symbol + " " + alert.pnl_pct + "%";
+    $("tpslSell").dataset.mint = alert.mint; $("tpslSell").dataset.sym = alert.symbol;
+    const key = alert.kind + alert.mint;
+    if (key !== lastAlertKey && d.settings && d.settings.sound_alert) beep();
+    lastAlertKey = key;
+  } else { bar.classList.remove("show"); lastAlertKey = ""; }
+}
+$("portList").addEventListener("click", (e) => {
+  const b = e.target.closest("button"); if (!b) return;
+  liveSell(b.dataset.mint, b.dataset.sym, b.dataset.pct);
+});
+$("tpslSell").onclick = () => liveSell($("tpslSell").dataset.mint, $("tpslSell").dataset.sym, "100%");
+async function liveSell(mint, symbol, pct){
+  if (!mint) return;
+  lastTok = Object.assign({}, lastTok||{}, { mint: mint, symbol: symbol || "?", verdict: "PASSED" });
+  const provider = getProvider();
+  if (!provider){ toast("Open in Phantom App to sell"); return; }
+  if (!(await ensureSignedIn())) return;
+  state.busy = true;
+  try{
+    txMsg("Building unsigned sell " + pct + "…");
+    const r = await post("/api/phantom/build-swap", { publicKey: state.phantom.pubkey, action: "sell", mint: mint,
+      amount: pct, denominatedInSol: false, slippage: state.slippage, pool: "auto" });
+    if (!r.ok || !r.data || !r.data.ok){ txMsg('<span class="red">'+esc((r.data&&r.data.error)||"sell build failed")+'</span>'); return; }
+    const sim = await post("/api/live/simulate", { transaction: r.data.transaction });
+    if (sim.ok && sim.data && sim.data.success === false){
+      txMsg('<span class="red">Simulation predicts failure: '+esc(JSON.stringify(sim.data.err))+'</span>'); return;
+    }
+    const bytes = b64ToBytes(r.data.transaction);
+    let tx; try { tx = window.solanaWeb3.VersionedTransaction.deserialize(bytes); } catch(e){ tx = window.solanaWeb3.Transaction.from(bytes); }
+    const res = await provider.signAndSendTransaction(tx);
+    const sig = typeof res === "string" ? res : (res && res.signature) || "";
+    txMsg('<span class="green">SELL $'+esc(symbol)+' sent.</span> <a target="_blank" rel="noopener" href="https://solscan.io/tx/'+encodeURIComponent(sig)+'">Solscan</a>');
+    post("/api/phantom/log", { signature: sig, action: "sell", mint: mint, symbol: symbol });
+    post("/api/live/fill", { mint: mint, action: "sell", solAmount: 0, tokenAmount: 0 });
+    setTimeout(loadPortfolio, 4000);
+  }catch(e){ txMsg('<span class="red">'+esc((e&&e.message)||"sell cancelled")+'</span>'); }
+  finally { state.busy = false; }
+}
+setInterval(loadPortfolio, 15000);
 
 // ---------------------------------------------------------------- boot
 setMode(state.mode);

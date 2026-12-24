@@ -38,7 +38,7 @@ import urllib.request
 from collections import deque
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse
@@ -54,6 +54,18 @@ from auth import (
     verify_ed25519,
 )
 from filters import CHECK_NAMES, FilterSettings, SevenCheckEngine, TokenInfo, bonding_progress_pct
+from live import (
+    DEFAULT_LIVE_SETTINGS,
+    TOKEN_2022,
+    TOKEN_PROGRAM,
+    clamp_live_settings,
+    dex_badge,
+    holder_concentration,
+    lookup_price,
+    parse_token_accounts,
+    sniper_heuristic,
+    utc_day,
+)
 from paper_trader import PaperSettings, PaperTrader
 
 try:
@@ -279,9 +291,30 @@ class WalletSession:
         self.session_running = True
         self.phantom_log: List[Dict[str, Any]] = []
         self.events: deque = deque(maxlen=80)
+        self.live_settings: Dict[str, Any] = dict(DEFAULT_LIVE_SETTINGS)
+        self.cost_basis: Dict[str, Dict[str, Any]] = {}
+        self.live_fills: List[Dict[str, Any]] = []
+        self.daily_loss_sol = 0.0
+        self.daily_key = utc_day()
 
     def event(self, kind: str, text: str) -> None:
         self.events.appendleft({"t": time.time(), "kind": kind, "text": text})
+
+    def roll_live_day(self) -> None:
+        key = utc_day()
+        if key != self.daily_key:
+            self.daily_key = key
+            self.daily_loss_sol = 0.0
+
+    def live_buy_block(self, amount_sol: float) -> Optional[str]:
+        self.roll_live_day()
+        cap = float(self.live_settings.get("max_sol_per_trade") or 0.05)
+        if amount_sol > cap + 1e-12:
+            return f"buy exceeds max SOL per trade ({cap:g})"
+        limit = float(self.live_settings.get("daily_loss_limit_sol") or 0.20)
+        if self.daily_loss_sol >= limit:
+            return f"daily live loss limit reached ({self.daily_loss_sol:.4f} / {limit:g} SOL)"
+        return None
 
 
 # ============================================================ Bot
@@ -306,6 +339,7 @@ class Bot:
         self.tasks: List[asyncio.Task] = []
         self.lock = asyncio.Lock()
         self.goplus_queue: "asyncio.Queue[str]" = asyncio.Queue(maxsize=500)
+        self.holder_queue: "asyncio.Queue[str]" = asyncio.Queue(maxsize=500)
         self.wallets: Dict[str, WalletSession] = {}
         self.active_mint: Optional[str] = None
 
@@ -359,6 +393,16 @@ class Bot:
             "goplus_state": v["goplus_state"],
         })
         self.filters.count_final(mint, v)
+        holders = info.get("holders") or {}
+        age = time.time() - float(info.get("created") or time.time())
+        sniper = sniper_heuristic(info["ti"].dev_buy_pct, float(info.get("bonding_pct") or 0), age, holders.get("top10_pct"))
+        row.update({
+            "dex_status": dex_badge(bool(info.get("complete")), info.get("price_info")),
+            "top10_holder_pct": holders.get("top10_pct"),
+            "holder_warning": bool(holders.get("top10_warning")),
+            "sniper_risk": sniper["sniper_risk"],
+            "sniper_reasons": sniper["sniper_reasons"],
+        })
         if v["verdict"] == "PASSED" and prev != "PASSED":
             row["passed_at"] = time.time()
             self.active_mint = mint
@@ -431,6 +475,11 @@ class Bot:
             info["goplus"] = {"status": "not_indexed"}
         else:
             info["goplus"] = self._sim_goplus()
+        if feed == FEED_LIVE:
+            try:
+                self.holder_queue.put_nowait(t.mint)
+            except asyncio.QueueFull:
+                info["holders"] = {"status": "error"}
         if feed == FEED_LIVE and t.bonding_curve_key:
             self.watch[t.mint] = {"curve": t.bonding_curve_key, "until": now + 900, "kind": "scan"}
         self._reevaluate(t.mint)
@@ -675,6 +724,33 @@ async def goplus_worker() -> None:
 
     while True:
         mint = await bot.goplus_queue.get()
+        asyncio.create_task(run_one(mint))
+
+
+async def holder_worker() -> None:
+    sem = asyncio.Semaphore(3)
+
+    async def run_one(mint: str) -> None:
+        async with sem:
+            info = bot.tokens.get(mint) or {}
+            exclude = [info.get("bonding_curve_key") or "", info.get("ti").creator if info.get("ti") else ""]
+            try:
+                res = await asyncio.to_thread(
+                    holder_concentration,
+                    lambda method, params: _http_json(SOLANA_RPC_URL, {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}, 8.0).get("result"),
+                    mint,
+                    exclude,
+                )
+            except Exception:
+                res = {"status": "error", "top10_pct": None, "top10_warning": False}
+        async with bot.lock:
+            cur = bot.tokens.get(mint)
+            if cur is not None:
+                cur["holders"] = res
+                bot._reevaluate(mint)
+
+    while True:
+        mint = await bot.holder_queue.get()
         asyncio.create_task(run_one(mint))
 
 
@@ -969,6 +1045,7 @@ async def lifespan(app: FastAPI):
         asyncio.create_task(rpc_poll_loop()),
         asyncio.create_task(sol_price_loop()),
         asyncio.create_task(goplus_worker()),
+        asyncio.create_task(holder_worker()),
         asyncio.create_task(maintenance_loop()),
         asyncio.create_task(broadcast_loop()),
     ]
@@ -1452,6 +1529,24 @@ async def api_build_swap(request: Request):
         if amount <= 0 or (denom_sol and amount > 100):
             return JSONResponse({"ok": False, "error": "amount out of range"}, status_code=400)
 
+    sess = bot.wallet(wallet)
+    if action == "buy":
+        buy_sol = float(amount) if denom_sol else 0.0
+        if not denom_sol:
+            info_px = bot.tokens.get(mint) or {}
+            px = float(info_px.get("price_sol") or 0)
+            buy_sol = float(amount) * px if px > 0 else float(amount)
+        block = sess.live_buy_block(buy_sol)
+        if block:
+            return JSONResponse({"ok": False, "error": block, "sell_unlocked": True}, status_code=403)
+        slippage = float(sess.live_settings.get("slippage_pct") or slippage)
+        priority_fee = float(sess.live_settings.get("priority_fee_sol") or priority_fee)
+    else:
+        slippage = float(body.get("slippage", sess.live_settings.get("slippage_pct") or slippage))
+        priority_fee = float(body.get("priorityFee", sess.live_settings.get("priority_fee_sol") or priority_fee))
+        slippage = max(0.1, min(90.0, slippage))
+        priority_fee = max(0.0, min(0.05, priority_fee))
+
     errors: List[str] = []
     info = bot.tokens.get(mint, {})
     graduated = bool(info.get("complete"))
@@ -1518,6 +1613,223 @@ async def api_phantom_log_get(request: Request):
         return _unauthorized()
     sess = bot.wallet(wallet)
     return {"ok": True, "log": list(reversed(sess.phantom_log))}
+
+
+def _live_guard(request: Request, bucket: str, ip_limit: int, sess_limit: int) -> Tuple[Optional[str], Optional[JSONResponse]]:
+    wallet = _require_wallet(request)
+    if not wallet:
+        return None, _unauthorized()
+    limited = _check_rate(request, bucket, ip_limit, sess_limit)
+    if limited:
+        return None, limited
+    return wallet, None
+
+
+async def _wallet_token_accounts(pubkey: str) -> List[Dict[str, Any]]:
+    held: List[Dict[str, Any]] = []
+    for program in (TOKEN_PROGRAM, TOKEN_2022):
+        try:
+            res = await rpc_call("getTokenAccountsByOwner",
+                                 [pubkey, {"programId": program}, {"encoding": "jsonParsed", "commitment": "confirmed"}])
+            held.extend(parse_token_accounts(res))
+        except Exception:
+            continue
+    merged: Dict[str, Dict[str, Any]] = {}
+    for row in held:
+        mint = row["mint"]
+        if not mint or mint == SOL_MINT:
+            continue
+        cur = merged.get(mint)
+        if cur is None:
+            merged[mint] = dict(row)
+        else:
+            cur["amount"] = float(cur["amount"]) + float(row["amount"])
+            cur["raw"] = str(int(cur["raw"]) + int(row["raw"]))
+    return list(merged.values())
+
+
+@app.get("/api/live/portfolio")
+async def api_live_portfolio(request: Request):
+    wallet, err = _live_guard(request, "live", 12, 8)
+    if err:
+        return err
+    sess = bot.wallet(wallet)
+    sess.roll_live_day()
+    try:
+        bal = await rpc_call("getBalance", [wallet, {"commitment": "confirmed"}])
+        sol = int(bal["value"]) / LAMPORTS
+        accounts = await _wallet_token_accounts(wallet)
+    except Exception as e:
+        return JSONResponse({"ok": False, "error": f"RPC portfolio failed: {type(e).__name__}"}, status_code=502)
+    tokens = []
+    total_sol = sol
+    alerts = []
+    for acc in accounts:
+        mint = acc["mint"]
+        local = bot.tokens.get(mint)
+        price = await asyncio.to_thread(lookup_price, mint, bot.sol_usd, local)
+        px_sol = float(price.get("price_sol") or 0)
+        value_sol = float(acc["amount"]) * px_sol
+        total_sol += value_sol
+        basis = sess.cost_basis.get(mint) or {}
+        cost_sol = float(basis.get("cost_sol") or 0)
+        pnl_sol = (value_sol - cost_sol) if cost_sol else None
+        pnl_pct = ((value_sol / cost_sol) - 1.0) * 100.0 if cost_sol else None
+        item = {
+            "mint": mint,
+            "symbol": price.get("symbol") or ((local or {}).get("row") or {}).get("symbol") or mint[:4],
+            "name": price.get("name") or ((local or {}).get("row") or {}).get("name") or "",
+            "amount": acc["amount"],
+            "raw": acc["raw"],
+            "decimals": acc["decimals"],
+            "price_sol": px_sol or None,
+            "price_usd": price.get("price_usd") or None,
+            "value_sol": round(value_sol, 6),
+            "value_usd": round(value_sol * bot.sol_usd, 4),
+            "cost_sol": cost_sol or None,
+            "pnl_sol": None if pnl_sol is None else round(pnl_sol, 6),
+            "pnl_pct": None if pnl_pct is None else round(pnl_pct, 2),
+            "price_source": price.get("source"),
+            "dex_status": dex_badge(bool((local or {}).get("complete")), price),
+        }
+        tokens.append(item)
+        if pnl_pct is not None:
+            if pnl_pct >= float(sess.live_settings["tp_pct"]):
+                alerts.append({"mint": mint, "symbol": item["symbol"], "kind": "TP", "pnl_pct": item["pnl_pct"]})
+            elif pnl_pct <= -float(sess.live_settings["sl_pct"]):
+                alerts.append({"mint": mint, "symbol": item["symbol"], "kind": "SL", "pnl_pct": item["pnl_pct"]})
+    tokens.sort(key=lambda x: -float(x["value_sol"] or 0))
+    return {
+        "ok": True,
+        "wallet": wallet,
+        "sol": round(sol, 9),
+        "sol_usd": round(bot.sol_usd, 4),
+        "usd": round(sol * bot.sol_usd, 2),
+        "tokens": tokens,
+        "total_sol": round(total_sol, 6),
+        "total_usd": round(total_sol * bot.sol_usd, 2),
+        "alerts": alerts,
+        "settings": sess.live_settings,
+        "daily_loss_sol": round(sess.daily_loss_sol, 6),
+        "buy_blocked": sess.live_buy_block(0.0) if sess.daily_loss_sol >= float(sess.live_settings["daily_loss_limit_sol"]) else None,
+    }
+
+
+@app.get("/api/live/prices")
+async def api_live_prices(request: Request):
+    wallet, err = _live_guard(request, "live", 20, 12)
+    if err:
+        return err
+    raw = request.query_params.get("mints") or ""
+    mints = [m.strip() for m in raw.split(",") if valid_pubkey(m.strip())][:20]
+    out = {}
+    for mint in mints:
+        out[mint] = await asyncio.to_thread(lookup_price, mint, bot.sol_usd, bot.tokens.get(mint))
+    return {"ok": True, "wallet": wallet, "prices": out}
+
+
+@app.post("/api/live/simulate")
+async def api_live_simulate(request: Request):
+    wallet, err = _live_guard(request, "live", 8, 6)
+    if err:
+        return err
+    if not _csrf_ok(request):
+        return JSONResponse({"ok": False, "error": "cross-site request blocked"}, status_code=403)
+    body = await _json_body(request)
+    tx = str(body.get("transaction") or "")
+    if len(tx) < 80:
+        return JSONResponse({"ok": False, "error": "missing unsigned transaction"}, status_code=400)
+    try:
+        res = await rpc_call("simulateTransaction", [tx, {"encoding": "base64", "sigVerify": False, "commitment": "confirmed"}])
+    except Exception as e:
+        return JSONResponse({"ok": False, "error": f"simulate failed: {type(e).__name__}"}, status_code=502)
+    value = (res or {}).get("value") or {}
+    sim_err = value.get("err")
+    logs = value.get("logs") or []
+    return {
+        "ok": True,
+        "wallet": wallet,
+        "success": sim_err is None,
+        "err": sim_err,
+        "logs": logs[-8:],
+        "units": value.get("unitsConsumed"),
+        "warning": None if sim_err is None else "Simulation predicts this transaction will fail. Approving it may still burn fees.",
+    }
+
+
+@app.get("/api/live/settings")
+async def api_live_settings_get(request: Request):
+    wallet, err = _live_guard(request, "ctrl", 30, 20)
+    if err:
+        return err
+    sess = bot.wallet(wallet)
+    sess.roll_live_day()
+    return {"ok": True, "wallet": wallet, "settings": sess.live_settings,
+            "daily_loss_sol": sess.daily_loss_sol, "cost_basis": sess.cost_basis}
+
+
+@app.post("/api/live/settings")
+async def api_live_settings_set(request: Request):
+    wallet, err = _live_guard(request, "ctrl", 20, 10)
+    if err:
+        return err
+    body = await _json_body(request)
+    try:
+        sess = bot.wallet(wallet)
+        sess.live_settings = clamp_live_settings(body, sess.live_settings)
+    except (TypeError, ValueError) as e:
+        return JSONResponse({"ok": False, "error": f"invalid value: {e}"}, status_code=400)
+    return {"ok": True, "settings": sess.live_settings}
+
+
+@app.get("/api/live/tpsl")
+async def api_live_tpsl(request: Request):
+    wallet, err = _live_guard(request, "live", 20, 12)
+    if err:
+        return err
+    # Reuse portfolio alerts without duplicating a second unauthenticated path.
+    return await api_live_portfolio(request)
+
+
+@app.post("/api/live/fill")
+async def api_live_fill(request: Request):
+    wallet, err = _live_guard(request, "log", 20, 15)
+    if err:
+        return err
+    body = await _json_body(request)
+    mint = str(body.get("mint") or "")
+    action = str(body.get("action") or "").lower()
+    if not valid_pubkey(mint) or action not in ("buy", "sell"):
+        return JSONResponse({"ok": False, "error": "invalid fill"}, status_code=400)
+    try:
+        sol_amount = float(body.get("solAmount") or 0)
+        token_amount = float(body.get("tokenAmount") or 0)
+    except (TypeError, ValueError):
+        return JSONResponse({"ok": False, "error": "invalid amounts"}, status_code=400)
+    sess = bot.wallet(wallet)
+    sess.roll_live_day()
+    if action == "buy" and sol_amount > 0:
+        prev = sess.cost_basis.get(mint) or {"cost_sol": 0.0, "tokens": 0.0}
+        prev["cost_sol"] = float(prev.get("cost_sol") or 0) + sol_amount
+        prev["tokens"] = float(prev.get("tokens") or 0) + max(0.0, token_amount)
+        sess.cost_basis[mint] = prev
+    elif action == "sell":
+        prev = sess.cost_basis.get(mint) or {"cost_sol": 0.0, "tokens": 0.0}
+        held = float(prev.get("tokens") or 0)
+        frac = 1.0 if held <= 0 or token_amount <= 0 else min(1.0, token_amount / held)
+        cost = float(prev.get("cost_sol") or 0) * frac
+        pnl = sol_amount - cost
+        if pnl < 0:
+            sess.daily_loss_sol += abs(pnl)
+        remain_tokens = max(0.0, held - max(0.0, token_amount))
+        remain_cost = max(0.0, float(prev.get("cost_sol") or 0) - cost)
+        if remain_tokens <= 0 or frac >= 0.999:
+            sess.cost_basis.pop(mint, None)
+        else:
+            sess.cost_basis[mint] = {"cost_sol": remain_cost, "tokens": remain_tokens}
+    sess.live_fills.append({"t": time.time(), "mint": mint, "action": action, "sol": sol_amount, "tokens": token_amount})
+    sess.live_fills = sess.live_fills[-100:]
+    return {"ok": True, "daily_loss_sol": sess.daily_loss_sol, "cost_basis": sess.cost_basis.get(mint)}
 
 
 @app.websocket("/ws")
