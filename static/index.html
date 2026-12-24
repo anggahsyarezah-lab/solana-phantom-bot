@@ -314,7 +314,7 @@
     </div>
     <div class="autogrid">
       <div class="box"><span>BURNER WALLET</span><b class="mono" id="autoBurner">—</b></div>
-      <div class="box"><span>BURNER SOL</span><b class="mono" id="autoSol">—</b></div>
+      <div class="box"><span id="autoSolLabel">SIM SOL</span><b class="mono" id="autoSol">—</b></div>
       <div class="box"><span>REALIZED TODAY</span><b class="mono" id="autoPnl">0.0000 SOL</b></div>
       <div class="box"><span>DAILY LOSS</span><b class="mono" id="autoLoss">0.0000 SOL</b></div>
     </div>
@@ -1047,7 +1047,7 @@ async function loadAuto(){
   $("autoBurner").textContent = d.burner_pubkey ? short(d.burner_pubkey) : "needs secrets";
   $("autoBurner").title = d.burner_pubkey || "";
   $("autoSol").textContent = d.sol_balance==null ? "—" : Number(d.sol_balance).toFixed(4);
-  $("autoSol").previousElementSibling && ($("autoSol").previousElementSibling.textContent = mode === "sim" ? "SIM SOL" : "BURNER SOL");
+  $("autoSolLabel").textContent = mode === "sim" ? "SIM SOL" : "BURNER SOL";
   $("autoPnl").textContent = Number(d.realized_today_sol||0).toFixed(4) + " SOL";
   $("autoLoss").textContent = Number(d.daily_loss_sol||0).toFixed(4) + " SOL";
   const c = d.config || {};
