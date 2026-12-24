@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 import auto_store
-from auto_trader import AutoTrader
+from auto_trader import AutoTrader, autopilot_sizing, choose_regime, skim_amount
 
 
 class AutoEngineTest(unittest.TestCase):
@@ -85,6 +85,52 @@ class AutoEngineTest(unittest.TestCase):
         bot.mark_price(mint, 1.01)
         sig = bot.exit_signal(mint)
         self.assertEqual(sig["reason"], "Max Hold Time")
+
+    def test_autopilot_sizing_scales_with_balance(self) -> None:
+        small = autopilot_sizing(0.05)
+        self.assertEqual(small["min_sol_reserve"], 0.015)
+        self.assertEqual(small["max_open_positions"], 1)
+        self.assertGreaterEqual(small["buy_amount_sol"], 0.005)
+        self.assertLessEqual(small["buy_amount_sol"], 0.25)
+        tiny = autopilot_sizing(0.03)
+        self.assertEqual(tiny["min_sol_reserve"], 0.008)
+        big = autopilot_sizing(2.0)
+        self.assertEqual(big["max_open_positions"], 3)
+        self.assertAlmostEqual(big["buy_amount_sol"], min(0.25, (2.0 - 0.015) * 0.15), places=6)
+        defensive = autopilot_sizing(2.0, 0.6)
+        self.assertLess(defensive["buy_amount_sol"], big["buy_amount_sol"])
+
+    def test_regime_switching(self) -> None:
+        self.assertEqual(choose_regime(0.10, 40.0, 0, 2), "NORMAL")
+        self.assertEqual(choose_regime(0.10, 70.0, 0, 6), "MOMENTUM")
+        self.assertEqual(choose_regime(0.60, 70.0, 0, 6), "DEFENSIVE")
+        self.assertEqual(choose_regime(0.10, 70.0, 2, 6), "DEFENSIVE")
+
+    def test_consecutive_loss_cooldown(self) -> None:
+        bot = AutoTrader()
+        mint = "MintLoss11111111111111111111111111111"
+        for i in range(3):
+            bot.open_position(mint + str(i), "L", 0.02, 1.0, 1)
+            bot.close_position(mint + str(i), 0.01, "Hard Stop Loss", 100.0)
+        self.assertGreater(bot.pause_until, time.time())
+        bot.running = True
+        with mock.patch("auto_trader.secrets_ready", return_value=True):
+            self.assertEqual(bot.buy_block(1.0), "consecutive-loss cooldown")
+
+    def test_auto_skim_threshold(self) -> None:
+        self.assertIsNone(skim_amount(0.04, 1.0, 0.015, 0.05))
+        amount = skim_amount(0.10, 1.0, 0.015, 0.05)
+        self.assertAlmostEqual(amount, 0.03, places=6)
+        self.assertIsNone(skim_amount(0.10, 0.04, 0.015, 0.05))
+
+    def test_autopilot_persists_default_on(self) -> None:
+        bot = AutoTrader()
+        self.assertTrue(bot.autopilot)
+        bot.autopilot = False
+        auto_store.save_state(bot.persist_payload())
+        restored = AutoTrader()
+        restored.restore(auto_store.load_state())
+        self.assertFalse(restored.autopilot)
 
     def test_stop_clears_desired_running(self) -> None:
         bot = AutoTrader()

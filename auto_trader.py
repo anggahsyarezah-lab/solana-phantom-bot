@@ -50,6 +50,74 @@ DEFAULT_AUTO_CONFIG = {
     "consecutive_loss_pause_sec": 300.0,
 }
 
+REGIME_PARAMS = {
+    "NORMAL": {
+        "min_analyst_score": 84.0, "partial_tp_pct": 40.0, "partial_tp_sell_pct": 50.0,
+        "full_tp_pct": 120.0, "trailing_stop_pct": 15.0, "trail_drop_pct": 15.0,
+        "stop_loss_pct": 20.0, "max_hold_minutes": 12.0, "max_hold_sec": 720.0, "size_mult": 1.0,
+    },
+    "MOMENTUM": {
+        "min_analyst_score": 84.0, "partial_tp_pct": 50.0, "partial_tp_sell_pct": 50.0,
+        "full_tp_pct": 180.0, "trailing_stop_pct": 18.0, "trail_drop_pct": 18.0,
+        "stop_loss_pct": 20.0, "max_hold_minutes": 12.0, "max_hold_sec": 720.0, "size_mult": 1.0,
+    },
+    "DEFENSIVE": {
+        "min_analyst_score": 90.0, "partial_tp_pct": 25.0, "partial_tp_sell_pct": 50.0,
+        "full_tp_pct": 120.0, "trailing_stop_pct": 10.0, "trail_drop_pct": 10.0,
+        "stop_loss_pct": 14.0, "max_hold_minutes": 8.0, "max_hold_sec": 480.0, "size_mult": 0.6,
+    },
+}
+
+BASE_SLIPPAGE_BPS = 400.0
+BASE_PRIORITY_FEE_SOL = 0.00005
+SKIM_PROFIT_SOL = 0.05
+SKIM_FRACTION = 0.30
+
+
+def autopilot_sizing(balance: float, size_mult: float = 1.0) -> Dict[str, Any]:
+    balance = max(0.0, float(balance))
+    if balance >= 0.05:
+        reserve = 0.015
+    elif balance >= 0.02:
+        reserve = 0.008
+    else:
+        reserve = 0.005
+    tradable = max(0.0, balance - reserve)
+    buy = tradable * 0.15 * max(0.1, float(size_mult))
+    buy = max(0.005, min(0.25, buy)) if tradable >= 0.005 else 0.0
+    if buy > tradable:
+        buy = tradable
+    if tradable < 0.08:
+        max_pos = 1
+    elif tradable < 0.25:
+        max_pos = 2
+    else:
+        max_pos = 3
+    return {
+        "min_sol_reserve": reserve,
+        "tradable_sol": round(tradable, 6),
+        "buy_amount_sol": round(buy, 6),
+        "max_open_positions": max_pos,
+    }
+
+
+def choose_regime(rug_ratio: float, win_rate: float, consecutive_losses: int, trade_count: int) -> str:
+    if float(rug_ratio) >= 0.50 or int(consecutive_losses) >= 2:
+        return "DEFENSIVE"
+    if int(trade_count) >= 5 and float(win_rate) >= 60.0 and float(rug_ratio) < 0.25:
+        return "MOMENTUM"
+    return "NORMAL"
+
+
+def skim_amount(realized_since_skim: float, balance: float, reserve: float, working_capital: float) -> Optional[float]:
+    if float(realized_since_skim) < SKIM_PROFIT_SOL:
+        return None
+    amount = float(realized_since_skim) * SKIM_FRACTION
+    floor = float(reserve) + float(working_capital) + 0.005
+    if float(balance) - amount < floor or amount < 0.001:
+        return None
+    return round(amount, 6)
+
 
 def clamp_auto_config(data: Dict[str, Any], current: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     out = dict(current or DEFAULT_AUTO_CONFIG)
@@ -207,6 +275,17 @@ class AutoTrader:
         self.last_error = ""
         self.last_heartbeat = 0.0
         self.pause_reason = ""
+        self.autopilot = True
+        self.auto_skim_profit = True
+        self.regime = "NORMAL"
+        self.day_start_balance = 0.0
+        self.realized_since_skim = 0.0
+        self.recent_outcomes: Deque[int] = deque(maxlen=20)
+        self.rug_ratio = 0.0
+        self.slippage_bps_live = BASE_SLIPPAGE_BPS
+        self.priority_fee_live = BASE_PRIORITY_FEE_SOL
+        self.skip_logged: Set[str] = set()
+        self.last_balance = 0.0
 
     def event(self, kind: str, text: str) -> None:
         self.log.appendleft({"t": time.time(), "kind": kind, "text": text})
@@ -221,11 +300,88 @@ class AutoTrader:
             self.losses = 0
             self.total_trades = 0
             self.best_trade_pct = 0.0
+            self.day_start_balance = 0.0
 
     def status_label(self) -> str:
         if not secrets_ready():
             return "NEEDS SECRETS"
-        return "ALWAYS-ON · RUNNING" if self.running else "PAUSED"
+        if self.running and self.autopilot:
+            return "AUTO-PILOT: ACTIVE (24/7)"
+        return "PAUSED" if not self.running else "RUNNING"
+
+    def rolling_win_rate(self) -> float:
+        if not self.recent_outcomes:
+            return 0.0
+        return 100.0 * sum(self.recent_outcomes) / len(self.recent_outcomes)
+
+    def refresh_autopilot(self, balance: float, rug_ratio: float) -> None:
+        self.last_balance = float(balance or 0)
+        self.rug_ratio = float(rug_ratio or 0)
+        if self.day_start_balance <= 0 and self.last_balance > 0:
+            self.day_start_balance = self.last_balance
+        if not self.autopilot:
+            return
+        nxt = choose_regime(self.rug_ratio, self.rolling_win_rate(), self.consecutive_losses, len(self.recent_outcomes))
+        if nxt != self.regime:
+            self.event("regime", f"Switched to {nxt} mode")
+            self.regime = nxt
+        params = REGIME_PARAMS[self.regime]
+        sized = autopilot_sizing(self.last_balance, float(params["size_mult"]))
+        self.config.update(params)
+        self.config["min_sol_reserve"] = sized["min_sol_reserve"]
+        self.config["buy_amount_sol"] = sized["buy_amount_sol"]
+        self.config["buy_amount_ceiling_sol"] = 0.25
+        self.config["max_open_positions"] = sized["max_open_positions"]
+        start = self.day_start_balance or self.last_balance
+        self.config["daily_loss_limit_sol"] = max(0.005, round(start * 0.25, 6))
+        self.config["slippage_bps"] = self.slippage_bps_live
+        self.config["slippage_pct"] = self.slippage_bps_live / 100.0
+        self.config["priority_fee_sol"] = self.priority_fee_live
+        self.config["consecutive_loss_limit"] = 3
+        self.config["consecutive_loss_pause_sec"] = 300.0
+
+    def bump_fees(self) -> None:
+        self.slippage_bps_live = min(800.0, self.slippage_bps_live + 150.0)
+        self.priority_fee_live = min(0.0004, self.priority_fee_live * 1.6)
+        self.config["slippage_bps"] = self.slippage_bps_live
+        self.config["slippage_pct"] = self.slippage_bps_live / 100.0
+        self.config["priority_fee_sol"] = self.priority_fee_live
+
+    def reset_fees(self) -> None:
+        self.slippage_bps_live = BASE_SLIPPAGE_BPS
+        self.priority_fee_live = BASE_PRIORITY_FEE_SOL
+        self.config["slippage_bps"] = self.slippage_bps_live
+        self.config["slippage_pct"] = self.slippage_bps_live / 100.0
+        self.config["priority_fee_sol"] = self.priority_fee_live
+
+    def pilot_summary(self) -> str:
+        c = self.config
+        return (
+            f"Bot otomatis mengatur: {float(c['buy_amount_sol']):.3f} SOL/trade · "
+            f"Max {int(c['max_open_positions'])} posisi · Regime: {self.regime} · "
+            f"TP +{float(c['partial_tp_pct']):.0f}%/+{float(c['full_tp_pct']):.0f}% · "
+            f"Trailing {float(c['trailing_stop_pct']):.0f}% · SL -{float(c['stop_loss_pct']):.0f}%"
+        )
+
+    def note_skip(self, mint: str, symbol: str, reason: str) -> None:
+        if mint in self.skip_logged:
+            return
+        if len(self.skip_logged) > 200:
+            self.skip_logged.clear()
+        self.skip_logged.add(mint)
+        plain = {
+            "score below minimum": "skor masih di bawah batas aman",
+            "weak momentum": "harga belum naik cukup kuat",
+            "no momentum": "belum ada momentum beli",
+            "bonding window": "kurva bonding di luar zona aman",
+            "anti-rug flag": "ada tanda risiko rug",
+            "mint cooldown": "token ini baru saja ditrade",
+            "creator cooldown": "kreator ini baru saja rug",
+            "mcap window": "market cap di luar zona entry",
+            "confirming": "masih menunggu konfirmasi",
+        }.get(reason, reason)
+        if reason != "confirming":
+            self.event("skip", f"Lewati ${symbol}: {plain}")
 
     def persist_payload(self) -> Dict[str, Any]:
         self.roll_day()
@@ -248,6 +404,15 @@ class AutoTrader:
             "consecutive_losses": self.consecutive_losses,
             "pause_until": self.pause_until,
             "pause_reason": self.pause_reason,
+            "autopilot": bool(self.autopilot),
+            "auto_skim_profit": bool(self.auto_skim_profit),
+            "regime": self.regime,
+            "day_start_balance": self.day_start_balance,
+            "realized_since_skim": self.realized_since_skim,
+            "recent_outcomes": list(self.recent_outcomes),
+            "rug_ratio": self.rug_ratio,
+            "slippage_bps_live": self.slippage_bps_live,
+            "priority_fee_live": self.priority_fee_live,
         }
 
     def restore(self, payload: Optional[Dict[str, Any]]) -> None:
@@ -278,6 +443,17 @@ class AutoTrader:
         self.consecutive_losses = int(payload.get("consecutive_losses") or 0)
         self.pause_until = float(payload.get("pause_until") or 0)
         self.pause_reason = str(payload.get("pause_reason") or "")
+        self.autopilot = bool(payload.get("autopilot", True))
+        self.auto_skim_profit = bool(payload.get("auto_skim_profit", True))
+        regime = str(payload.get("regime") or "NORMAL")
+        self.regime = regime if regime in REGIME_PARAMS else "NORMAL"
+        self.day_start_balance = float(payload.get("day_start_balance") or 0)
+        self.realized_since_skim = float(payload.get("realized_since_skim") or 0)
+        outcomes = payload.get("recent_outcomes") or []
+        self.recent_outcomes = deque((1 if int(x) else 0 for x in outcomes[-20:]), maxlen=20)
+        self.rug_ratio = float(payload.get("rug_ratio") or 0)
+        self.slippage_bps_live = float(payload.get("slippage_bps_live") or BASE_SLIPPAGE_BPS)
+        self.priority_fee_live = float(payload.get("priority_fee_live") or BASE_PRIORITY_FEE_SOL)
         self.running = False
 
     def snapshot(self, sol_balance: Optional[float] = None) -> Dict[str, Any]:
@@ -320,6 +496,13 @@ class AutoTrader:
             "history": list(reversed(self.history[-40:])),
             "log": list(self.log)[:40],
             "last_error": self.last_error,
+            "autopilot": self.autopilot,
+            "auto_skim_profit": self.auto_skim_profit,
+            "regime": self.regime,
+            "pilot_summary": self.pilot_summary(),
+            "rug_ratio": round(self.rug_ratio, 3),
+            "day_start_balance": round(self.day_start_balance, 6),
+            "realized_since_skim": round(self.realized_since_skim, 6),
         }
 
     def buy_block(self, sol_balance: float) -> Optional[str]:
@@ -396,7 +579,7 @@ class AutoTrader:
             "pnl_pct": 0.0, "peak_pnl_pct": 0.0, "opened_at": time.time(), "partial_tp_done": False,
         }
         self.traded[mint] = time.time()
-        self.event("buy", f"AUTO BUY ${symbol} | {entry_sol:.4f} SOL")
+        self.event("buy", f"Beli ${symbol} sebesar {entry_sol:.4f} SOL karena skor dan momentum lolos filter {self.regime}")
 
     def mark_price(self, mint: str, price: float) -> None:
         p = self.positions.get(mint)
@@ -443,13 +626,16 @@ class AutoTrader:
         self.realized_today_sol += pnl
         pnl_pct = (pnl / cost * 100.0) if cost else 0.0
         self.total_trades += 1
+        self.realized_since_skim += pnl
         if pnl >= 0:
             self.wins += 1
             self.consecutive_losses = 0
+            self.recent_outcomes.append(1)
         else:
             self.losses += 1
             self.daily_loss_sol += abs(pnl)
             self.consecutive_losses += 1
+            self.recent_outcomes.append(0)
         self.best_trade_pct = max(self.best_trade_pct, pnl_pct)
         if frac >= 0.999:
             self.positions.pop(mint, None)
@@ -457,18 +643,18 @@ class AutoTrader:
             p["partial_tp_done"] = True
             p["entry_sol"] = float(p["entry_sol"]) * (1.0 - frac)
             p["token_amount"] = float(p.get("token_amount") or 0) * (1.0 - frac)
-        self.event("sell", f"AUTO SELL ${p['symbol']} | {reason} | {pnl:+.4f} SOL")
+        self.event("sell", f"Jual ${p['symbol']}: {reason} · hasil {pnl:+.4f} SOL")
         if pnl < 0 and ("Stop" in reason or "Rug" in reason):
             self.block_creator(str(p.get("creator") or ""))
         if self.consecutive_losses >= int(self.config["consecutive_loss_limit"]):
             self.pause_until = time.time() + float(self.config["consecutive_loss_pause_sec"])
             self.pause_reason = "consecutive-loss cooldown"
-            self.event("risk", "Paused new buys after consecutive losses")
+            self.event("risk", "Tiga kali rugi beruntun — bot istirahat 5 menit, lalu jalan lagi otomatis")
         if self.daily_loss_sol >= float(self.config["daily_loss_limit_sol"]):
             self.running = False
             self.desired_running = False
             self.pause_reason = "daily loss limit reached"
-            self.event("risk", "Daily loss limit reached — new buys paused, exits stay active")
+            self.event("risk", "Batas rugi harian tercapai (25% saldo awal hari ini). Bot berhenti beli dan tetap menjaga posisi terbuka.")
 
     def record_trade(self, side: str, mint: str, symbol: str, signature: str, sol: float, reason: str = "") -> None:
         self.history.append({

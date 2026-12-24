@@ -76,6 +76,7 @@ from auto_trader import (
     owner_wallet,
     secrets_ready,
     sign_unsigned_tx,
+    skim_amount,
 )
 from paper_trader import PaperSettings, PaperTrader
 
@@ -1083,19 +1084,73 @@ async def _simulate_and_send(signed: bytes) -> str:
     return str(sig)
 
 
+def feed_rug_ratio() -> float:
+    rows = []
+    for mint in list(bot.order)[:80]:
+        info = bot.tokens.get(mint)
+        if not info:
+            continue
+        row = info.get("row") or {}
+        if row.get("verdict") in ("PASSED", "REJECTED"):
+            rows.append(row)
+    if len(rows) < 8:
+        return 0.0
+    bad = 0
+    for row in rows:
+        reason = str(row.get("reason") or "").lower()
+        if row.get("holder_warning") or row.get("sniper_risk") or "rug" in reason:
+            bad += 1
+        elif row.get("verdict") == "REJECTED":
+            bad += 1
+    return bad / len(rows)
+
+
+async def maybe_skim_profit(balance: float) -> None:
+    if not auto.autopilot or not auto.auto_skim_profit or not secrets_ready():
+        return
+    reserve = float(auto.config["min_sol_reserve"])
+    working = float(auto.config["buy_amount_sol"]) * max(1, int(auto.config["max_open_positions"]))
+    amount = skim_amount(auto.realized_since_skim, balance, reserve, working)
+    if not amount:
+        return
+    dest = owner_wallet()
+    kp = load_burner_keypair()
+    if not dest or kp is None:
+        return
+    try:
+        bh = await _rpc("getLatestBlockhash", [{"commitment": "confirmed"}])
+        blockhash = ((bh or {}).get("value") or {}).get("blockhash")
+        signed = await asyncio.to_thread(build_sol_transfer, kp, dest, int(amount * LAMPORTS), blockhash)
+        sig = await _simulate_and_send(signed)
+    except Exception as e:
+        auto.last_error = type(e).__name__
+        auto.event("error", f"Auto-skim gagal: {type(e).__name__}")
+        return
+    auto.realized_since_skim = 0.0
+    auto.record_trade("skim", "", "PROFIT", sig, amount, "auto skim")
+    auto.event("skim", f"Kirim {amount:.4f} SOL profit ke Phantom utama · https://solscan.io/tx/{sig}")
+    persist_auto()
+
+
 async def _execute_swap(action: str, mint: str, amount: Any, denom_sol: bool) -> str:
     pk = burner_pubkey()
     last_err = "swap failed"
-    for _attempt in range(3):
+    for attempt in range(3):
         try:
             unsigned = await _build_unsigned_for(
                 pk, action, mint, amount, denom_sol,
                 float(auto.config["slippage_pct"]), float(auto.config["priority_fee_sol"]),
             )
             signed = await asyncio.to_thread(sign_unsigned_tx, unsigned)
-            return await _simulate_and_send(signed)
+            sig = await _simulate_and_send(signed)
+            if auto.autopilot:
+                auto.reset_fees()
+            return sig
         except Exception as e:
             last_err = type(e).__name__
+            if auto.autopilot and attempt < 2:
+                auto.bump_fees()
+                auto.event("fee", "Transaksi macet, bot menaikkan slippage dan priority fee sebentar")
             await asyncio.sleep(0.6)
     raise RuntimeError(last_err)
 
@@ -1202,9 +1257,12 @@ async def auto_engine_loop() -> None:
                     except Exception as e:
                         auto.last_error = type(e).__name__
                         auto.event("error", f"exit failed for ${pos.get('symbol')}: {type(e).__name__}")
+            sol = await _burner_sol() if secrets_ready() else 0.0
+            auto.refresh_autopilot(sol, feed_rug_ratio())
+            if auto.running and secrets_ready():
+                await maybe_skim_profit(sol)
             if not auto.running or not secrets_ready():
                 continue
-            sol = await _burner_sol()
             block = auto.buy_block(sol)
             if block:
                 continue
@@ -1225,12 +1283,16 @@ async def auto_engine_loop() -> None:
                         reason = auto.entry_ready(mint, row, price, mcap)
                         if reason is None:
                             candidates.append((mint, row, price))
+                        else:
+                            auto.note_skip(mint, str(row.get("symbol") or "?"), reason)
             if not candidates:
                 continue
             mint, row, price = candidates[0]
             amount = float(auto.config["buy_amount_sol"])
             if amount > float(auto.config["buy_amount_ceiling_sol"]):
                 amount = float(auto.config["buy_amount_ceiling_sol"])
+            if amount < 0.005:
+                continue
             sig = await _execute_swap("buy", mint, amount, True)
             auto.open_position(mint, str(row.get("symbol") or "?"), amount, price, 0.0, str(row.get("creator") or ""))
             auto.record_trade("buy", mint, str(row.get("symbol") or "?"), sig, amount, "entry")
@@ -1253,7 +1315,7 @@ async def lifespan(app: FastAPI):
             auto.running = True
             if not auto.started_at:
                 auto.started_at = time.time()
-            auto.event("ctrl", "AUTO BOT resumed after server start")
+            auto.event("ctrl", "AUTO-PILOT resumed after server start")
         elif auto.desired_running and loss_breached:
             auto.desired_running = False
             auto.running = False
@@ -2123,7 +2185,11 @@ async def api_auto_config(request: Request):
         auto.config = clamp_auto_config(body, auto.config)
     except (TypeError, ValueError) as e:
         return JSONResponse({"ok": False, "error": f"invalid value: {e}"}, status_code=400)
-    auto.event("ctrl", "Auto config updated")
+    if "autopilot" in body:
+        auto.autopilot = bool(body.get("autopilot"))
+    if "auto_skim_profit" in body:
+        auto.auto_skim_profit = bool(body.get("auto_skim_profit"))
+    auto.event("ctrl", "Auto-pilot settings updated" if auto.autopilot else "Manual auto config updated")
     persist_auto()
     return {"ok": True, "config": auto.config}
 
@@ -2143,7 +2209,7 @@ async def api_auto_start(request: Request):
     auto.desired_running = True
     auto.started_at = time.time()
     auto.pause_reason = ""
-    auto.event("ctrl", "AUTO BOT STARTED")
+    auto.event("ctrl", "AUTO-PILOT STARTED" if auto.autopilot else "AUTO BOT STARTED")
     persist_auto()
     return {"ok": True, "status": auto.status_label(), "running": True}
 
