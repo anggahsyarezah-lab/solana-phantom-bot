@@ -277,6 +277,13 @@
   <!-- Auto bot -->
   <section class="auto" id="autoPanel">
     <div class="feedhead"><h3>AUTO BOT</h3><span id="autoStatus">PAUSED</span></div>
+    <div class="meta" id="autoMeta">uptime — • heartbeat —</div>
+    <div class="autogrid" style="margin-top:8px">
+      <div class="box"><span>WIN RATE</span><b class="mono" id="autoWin">0%</b></div>
+      <div class="box"><span>AUTO TRADES</span><b class="mono" id="autoTrades">0</b></div>
+      <div class="box"><span>BEST TRADE</span><b class="mono" id="autoBest">0%</b></div>
+      <div class="box"><span>UNREALIZED</span><b class="mono" id="autoUnreal">0.0000 SOL</b></div>
+    </div>
     <div class="genbox" id="burnerGen">
       <h4>BUAT BURNER WALLET BARU</h4>
       <div class="autorow"><button class="g" id="btnGenBurner">Generate New Burner Wallet</button>
@@ -304,12 +311,23 @@
       <button class="r" id="autoPanic">Panic Sell All</button>
       <button id="autoWithdraw">Withdraw to Main Phantom</button>
     </div>
-    <div class="setrow"><span>Buy amount SOL</span><input type="number" id="autoBuyAmt" step="0.01" min="0.001"></div>
-    <div class="setrow"><span>Max open positions</span><input type="number" id="autoMaxPos" step="1" min="1"></div>
-    <div class="setrow"><span>Daily loss limit SOL</span><input type="number" id="autoDayLoss" step="0.01" min="0.001"></div>
-    <div class="setrow"><span>Min SOL reserve</span><input type="number" id="autoReserve" step="0.001" min="0.005"></div>
-    <div class="autorow"><button class="g" id="autoSave">Save Auto Config</button></div>
+    <details class="genbox" open>
+      <summary>Strategy &amp; Risk</summary>
+      <div class="setrow"><span>Buy amount SOL</span><input type="number" id="autoBuyAmt" step="0.01" min="0.001" value="0.02"></div>
+      <div class="setrow"><span>Max open positions</span><input type="number" id="autoMaxPos" step="1" min="1" value="2"></div>
+      <div class="setrow"><span>Daily loss limit SOL</span><input type="number" id="autoDayLoss" step="0.01" min="0.001" value="0.10"></div>
+      <div class="setrow"><span>Min SOL reserve</span><input type="number" id="autoReserve" step="0.001" min="0.005" value="0.015"></div>
+      <div class="setrow"><span>Min analyst score</span><input type="number" id="autoMinScore" step="1" min="0" max="100" value="82"></div>
+      <div class="setrow"><span>Partial TP %</span><input type="number" id="autoPartialTp" step="1" min="1" value="40"></div>
+      <div class="setrow"><span>Trailing stop %</span><input type="number" id="autoTrail" step="1" min="1" value="15"></div>
+      <div class="setrow"><span>Hard SL %</span><input type="number" id="autoSl" step="1" min="1" value="20"></div>
+      <div class="setrow"><span>Max hold min</span><input type="number" id="autoHold" step="1" min="1" value="15"></div>
+      <div class="setrow"><span>Slippage %</span><input type="number" id="autoSlip" step="0.1" min="0.1" value="15"></div>
+      <div class="setrow"><span>Priority fee SOL</span><input type="number" id="autoPrio" step="0.0001" min="0" value="0.0001"></div>
+      <div class="autorow"><button class="g" id="autoSave">Save Auto Config</button></div>
+    </details>
     <div class="tlist" style="margin-top:12px"><div class="label">OPEN AUTO POSITIONS</div><div id="autoPos"></div></div>
+    <div class="tlist" style="margin-top:12px"><div class="label">AUTO TRADE HISTORY</div><div id="autoHist"></div></div>
     <div class="tlist" style="margin-top:12px"><div class="label">AUTO LOG</div><div id="autoLog"></div></div>
   </section>
 
@@ -755,6 +773,7 @@ function initPhantom(){
       if (!(me.ok && me.data && me.data.authenticated)) await ensureSignedIn();
       await fetchBalance();
       loadPortfolio();
+      loadAuto();
     }).catch(() => {});
   }
   refreshWalletBtn();
@@ -965,9 +984,19 @@ $("copyGenOwner").onclick = async () => {
 
 async function loadAuto(){
   renderGenOwner();
+  const health = await api("/api/health");
+  if (health.ok && health.data){
+    const running = !!health.data.auto_running;
+    $("autoStatus").textContent = running ? "ALWAYS-ON · RUNNING" : "PAUSED";
+    $("autoStatus").style.color = running ? "#00ff88" : "";
+    $("autoMeta").textContent = "uptime " + Math.round(health.data.uptime_s || 0) + "s • heartbeat " + (running ? "live" : "—");
+  }
   if (!state.phantom.pubkey){
-    $("autoStatus").textContent = "NEEDS SECRETS";
+    if (!health.ok || !health.data || !health.data.auto_running) $("autoStatus").textContent = "SIGN IN";
     $("genFields").style.display = "";
+    $("autoPos").innerHTML = '<div class="empty">Sign in to see open auto positions.</div>';
+    $("autoHist").innerHTML = '<div class="empty">Sign in to see auto trade history.</div>';
+    $("autoLog").innerHTML = '<div class="empty">Sign in to see the auto log.</div>';
     return;
   }
   const r = await api("/api/auto/status");
@@ -980,6 +1009,15 @@ async function loadAuto(){
   $("autoTabBtn").style.display = "";
   const d = r.data;
   $("autoStatus").textContent = d.status || "PAUSED";
+  $("autoStatus").style.color = d.running ? "#00ff88" : "";
+  const up = Math.round(d.uptime_s || 0);
+  const hb = d.last_heartbeat ? new Date(d.last_heartbeat * 1000).toLocaleTimeString() : "—";
+  $("autoMeta").textContent = "uptime " + up + "s • heartbeat " + hb + (d.pause_reason ? " • " + d.pause_reason : "");
+  $("autoWin").textContent = (d.win_rate || 0) + "%";
+  $("autoTrades").textContent = d.total_trades || 0;
+  $("autoBest").textContent = (d.best_trade_pct || 0) + "%";
+  const unreal = (d.positions || []).reduce((s, p) => s + ((p.entry_sol || 0) * ((p.pnl_pct || 0) / 100)), 0);
+  $("autoUnreal").textContent = unreal.toFixed(4) + " SOL";
   $("autoBurner").textContent = d.burner_pubkey ? short(d.burner_pubkey) : "needs secrets";
   $("autoBurner").title = d.burner_pubkey || "";
   $("autoSol").textContent = d.sol_balance==null ? "—" : Number(d.sol_balance).toFixed(4);
@@ -990,7 +1028,15 @@ async function loadAuto(){
   if (!$("autoMaxPos").value) $("autoMaxPos").value = c.max_open_positions ?? 2;
   if (!$("autoDayLoss").value) $("autoDayLoss").value = c.daily_loss_limit_sol ?? 0.1;
   if (!$("autoReserve").value) $("autoReserve").value = c.min_sol_reserve ?? 0.015;
-  $("autoPos").innerHTML = (d.positions||[]).length ? d.positions.map(p => '<div class="trow"><span>$'+esc(p.symbol)+' <span class="muted">peak '+(p.peak_pnl_pct||0).toFixed(1)+'%</span></span><span class="mono '+((p.pnl_pct||0)>=0?"green":"red")+'">'+(p.pnl_pct||0).toFixed(1)+'%</span></div>').join("") : '<div class="empty">No open auto positions.</div>';
+  if (!$("autoMinScore").value) $("autoMinScore").value = c.min_analyst_score ?? 82;
+  if (!$("autoPartialTp").value) $("autoPartialTp").value = c.partial_tp_pct ?? 40;
+  if (!$("autoTrail").value) $("autoTrail").value = c.trailing_stop_pct ?? 15;
+  if (!$("autoSl").value) $("autoSl").value = c.stop_loss_pct ?? 20;
+  if (!$("autoHold").value) $("autoHold").value = c.max_hold_minutes ?? 15;
+  if (!$("autoSlip").value) $("autoSlip").value = c.slippage_pct ?? 15;
+  if (!$("autoPrio").value) $("autoPrio").value = c.priority_fee_sol ?? 0.0001;
+  $("autoPos").innerHTML = (d.positions||[]).length ? d.positions.map(p => '<div class="trow"><span>$'+esc(p.symbol)+' <span class="muted">peak '+(p.peak_pnl_pct||0).toFixed(1)+'%</span></span><span><span class="mono '+((p.pnl_pct||0)>=0?"green":"red")+'">'+(p.pnl_pct||0).toFixed(1)+'%</span> <button data-sell="'+esc(p.mint)+'">Sell Now</button></span></div>').join("") : '<div class="empty">No open auto positions.</div>';
+  $("autoHist").innerHTML = (d.history||[]).length ? d.history.map(h => '<div class="trow"><span>'+esc((h.side||"").toUpperCase())+' $'+esc(h.symbol||"")+'</span>'+(h.solscan ? '<a class="green" target="_blank" rel="noopener" href="'+esc(h.solscan)+'">Solscan</a>' : '')+'</div>').join("") : '<div class="empty">No auto trades yet.</div>';
   $("autoLog").innerHTML = (d.log||[]).slice(0,12).map(x => '<div class="trow"><span>'+esc(x.text)+'</span></div>').join("") || '<div class="empty">No auto activity yet.</div>';
   $("genFields").style.display = d.secrets_ready ? "none" : "";
 }
@@ -1009,10 +1055,20 @@ $("autoPanic").onclick = async () => { if (!confirm("Panic sell all burner posit
 $("autoWithdraw").onclick = async () => { if (!confirm("Withdraw burner SOL to your main Phantom wallet?")) return; const r = await post("/api/auto/withdraw", {}); toast(r.ok ? "Withdraw sent" : ((r.data&&r.data.error)||"withdraw failed")); loadAuto(); };
 $("autoSave").onclick = async () => {
   const r = await post("/api/auto/config", { buy_amount_sol: $("autoBuyAmt").value, max_open_positions: $("autoMaxPos").value,
-    daily_loss_limit_sol: $("autoDayLoss").value, min_sol_reserve: $("autoReserve").value });
+    daily_loss_limit_sol: $("autoDayLoss").value, min_sol_reserve: $("autoReserve").value,
+    min_analyst_score: $("autoMinScore").value, partial_tp_pct: $("autoPartialTp").value,
+    trailing_stop_pct: $("autoTrail").value, stop_loss_pct: $("autoSl").value,
+    max_hold_minutes: $("autoHold").value, slippage_pct: $("autoSlip").value, priority_fee_sol: $("autoPrio").value });
   toast(r.ok ? "Auto config saved" : "config failed"); loadAuto();
 };
+$("autoPos").addEventListener("click", async (e) => {
+  const b = e.target.closest("button"); if (!b || !b.dataset.sell) return;
+  const r = await post("/api/auto/sell", { mint: b.dataset.sell });
+  toast(r.ok ? "Sell sent" : ((r.data && r.data.error) || "sell failed")); loadAuto();
+});
 setInterval(loadAuto, 8000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) loadAuto(); });
+window.addEventListener("pageshow", () => { loadAuto(); });
 
 // ---------------------------------------------------------------- boot
 setMode(state.mode);

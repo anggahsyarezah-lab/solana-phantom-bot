@@ -1,8 +1,8 @@
 """Owner-only autonomous burner-wallet trading engine.
 
 The burner private key is read only from the process environment. It is never
-logged, returned by APIs, or written to disk. The engine stays PAUSED on
-startup until the owner explicitly starts it.
+logged, returned by APIs, or written to disk. On startup the engine resumes
+only when persisted desired_running is true and secrets are configured.
 """
 from __future__ import annotations
 
@@ -14,6 +14,10 @@ from collections import deque
 from typing import Any, Callable, Deque, Dict, List, Optional, Set
 
 from live import utc_day
+
+
+def day_utc7(now: Optional[float] = None) -> str:
+    return time.strftime("%Y-%m-%d", time.gmtime((now or time.time()) + 7 * 3600))
 
 DEFAULT_AUTO_CONFIG = {
     "buy_amount_sol": 0.02,
@@ -27,14 +31,23 @@ DEFAULT_AUTO_CONFIG = {
     "max_mcap_sol": 80.0,
     "confirm_sec": 8.0,
     "min_momentum": 0.4,
-    "partial_tp_pct": 50.0,
+    "partial_tp_pct": 40.0,
     "partial_tp_sell_pct": 50.0,
-    "full_tp_pct": 150.0,
-    "trail_activate_pct": 25.0,
-    "trail_drop_pct": 18.0,
-    "stop_loss_pct": 25.0,
+    "full_tp_pct": 120.0,
+    "trail_activate_pct": 1.0,
+    "trail_drop_pct": 15.0,
+    "trailing_stop_pct": 15.0,
+    "stop_loss_pct": 20.0,
     "max_hold_sec": 900.0,
+    "max_hold_minutes": 15.0,
     "mint_cooldown_sec": 3600.0,
+    "creator_cooldown_sec": 3600.0,
+    "min_analyst_score": 82.0,
+    "min_bonding_pct": 8.0,
+    "max_bonding_pct": 55.0,
+    "slippage_bps": 1500.0,
+    "consecutive_loss_limit": 3,
+    "consecutive_loss_pause_sec": 300.0,
 }
 
 
@@ -55,13 +68,22 @@ def clamp_auto_config(data: Dict[str, Any], current: Optional[Dict[str, Any]] = 
         "partial_tp_pct": (5.0, 500.0),
         "partial_tp_sell_pct": (10.0, 90.0),
         "full_tp_pct": (10.0, 2000.0),
-        "trail_activate_pct": (5.0, 500.0),
+        "trail_activate_pct": (0.0, 500.0),
         "trail_drop_pct": (1.0, 80.0),
+        "trailing_stop_pct": (1.0, 80.0),
         "stop_loss_pct": (1.0, 90.0),
         "max_hold_sec": (30.0, 86400.0),
+        "max_hold_minutes": (1.0, 1440.0),
         "mint_cooldown_sec": (0.0, 86400.0),
+        "creator_cooldown_sec": (0.0, 86400.0),
+        "min_analyst_score": (0.0, 100.0),
+        "min_bonding_pct": (0.0, 100.0),
+        "max_bonding_pct": (0.0, 100.0),
+        "slippage_bps": (10.0, 9000.0),
+        "consecutive_loss_limit": (1, 20),
+        "consecutive_loss_pause_sec": (30.0, 3600.0),
     }
-    ints = {"max_open_positions"}
+    ints = {"max_open_positions", "consecutive_loss_limit"}
     for key, (lo, hi) in bounds.items():
         if key in data and data[key] is not None:
             val = int(float(data[key])) if key in ints else float(data[key])
@@ -70,6 +92,20 @@ def clamp_auto_config(data: Dict[str, Any], current: Optional[Dict[str, Any]] = 
         out["buy_amount_sol"] = out["buy_amount_ceiling_sol"]
     if out["min_mcap_sol"] > out["max_mcap_sol"]:
         out["min_mcap_sol"] = out["max_mcap_sol"]
+    if "max_hold_minutes" in data and data["max_hold_minutes"] is not None:
+        out["max_hold_sec"] = float(out["max_hold_minutes"]) * 60.0
+    elif "max_hold_sec" in data and data["max_hold_sec"] is not None:
+        out["max_hold_minutes"] = float(out["max_hold_sec"]) / 60.0
+    if "trailing_stop_pct" in data and data["trailing_stop_pct"] is not None:
+        out["trail_drop_pct"] = float(out["trailing_stop_pct"])
+    elif "trail_drop_pct" in data and data["trail_drop_pct"] is not None:
+        out["trailing_stop_pct"] = float(out["trail_drop_pct"])
+    if "slippage_bps" in data and data["slippage_bps"] is not None:
+        out["slippage_pct"] = float(out["slippage_bps"]) / 100.0
+    elif "slippage_pct" in data and data["slippage_pct"] is not None:
+        out["slippage_bps"] = float(out["slippage_pct"]) * 100.0
+    if out["min_bonding_pct"] > out["max_bonding_pct"]:
+        out["min_bonding_pct"] = out["max_bonding_pct"]
     return out
 
 
@@ -150,30 +186,99 @@ def build_sol_transfer(from_kp, to_pubkey: str, lamports: int, recent_blockhash:
 class AutoTrader:
     def __init__(self) -> None:
         self.running = False
+        self.desired_running = False
+        self.started_at = 0.0
         self.config = dict(DEFAULT_AUTO_CONFIG)
         self.positions: Dict[str, Dict[str, Any]] = {}
         self.traded: Dict[str, float] = {}
+        self.blocked_creators: Dict[str, float] = {}
         self.watch: Dict[str, Dict[str, Any]] = {}
         self.log: Deque[Dict[str, Any]] = deque(maxlen=120)
+        self.history: List[Dict[str, Any]] = []
         self.daily_loss_sol = 0.0
         self.realized_today_sol = 0.0
-        self.daily_key = utc_day()
+        self.wins = 0
+        self.losses = 0
+        self.total_trades = 0
+        self.best_trade_pct = 0.0
+        self.consecutive_losses = 0
+        self.pause_until = 0.0
+        self.daily_key = day_utc7()
         self.last_error = ""
+        self.last_heartbeat = 0.0
+        self.pause_reason = ""
 
     def event(self, kind: str, text: str) -> None:
         self.log.appendleft({"t": time.time(), "kind": kind, "text": text})
 
     def roll_day(self) -> None:
-        key = utc_day()
+        key = day_utc7()
         if key != self.daily_key:
             self.daily_key = key
             self.daily_loss_sol = 0.0
             self.realized_today_sol = 0.0
+            self.wins = 0
+            self.losses = 0
+            self.total_trades = 0
+            self.best_trade_pct = 0.0
 
     def status_label(self) -> str:
         if not secrets_ready():
             return "NEEDS SECRETS"
-        return "RUNNING" if self.running else "PAUSED"
+        return "ALWAYS-ON · RUNNING" if self.running else "PAUSED"
+
+    def persist_payload(self) -> Dict[str, Any]:
+        self.roll_day()
+        return {
+            "desired_running": bool(self.desired_running),
+            "started_at": self.started_at,
+            "config": self.config,
+            "open_positions": self.positions,
+            "daily_stats": {
+                "date": self.daily_key,
+                "realized_pnl_sol": self.realized_today_sol,
+                "daily_loss_sol": self.daily_loss_sol,
+                "wins": self.wins,
+                "losses": self.losses,
+                "total_trades": self.total_trades,
+                "best_trade_pct": self.best_trade_pct,
+            },
+            "trade_history": self.history[-100:],
+            "cooldowns": {"mints": self.traded, "creators": self.blocked_creators},
+            "consecutive_losses": self.consecutive_losses,
+            "pause_until": self.pause_until,
+            "pause_reason": self.pause_reason,
+        }
+
+    def restore(self, payload: Optional[Dict[str, Any]]) -> None:
+        if not payload:
+            return
+        self.desired_running = bool(payload.get("desired_running"))
+        self.started_at = float(payload.get("started_at") or 0)
+        if isinstance(payload.get("config"), dict):
+            self.config = clamp_auto_config(payload["config"], DEFAULT_AUTO_CONFIG)
+        positions = payload.get("open_positions") or {}
+        if isinstance(positions, dict):
+            self.positions = positions
+        stats = payload.get("daily_stats") or {}
+        if stats.get("date") == day_utc7():
+            self.daily_key = stats.get("date")
+            self.realized_today_sol = float(stats.get("realized_pnl_sol") or 0)
+            self.daily_loss_sol = float(stats.get("daily_loss_sol") or 0)
+            self.wins = int(stats.get("wins") or 0)
+            self.losses = int(stats.get("losses") or 0)
+            self.total_trades = int(stats.get("total_trades") or 0)
+            self.best_trade_pct = float(stats.get("best_trade_pct") or 0)
+        hist = payload.get("trade_history") or []
+        if isinstance(hist, list):
+            self.history = hist[-100:]
+        cool = payload.get("cooldowns") or {}
+        self.traded = dict(cool.get("mints") or {})
+        self.blocked_creators = dict(cool.get("creators") or {})
+        self.consecutive_losses = int(payload.get("consecutive_losses") or 0)
+        self.pause_until = float(payload.get("pause_until") or 0)
+        self.pause_reason = str(payload.get("pause_reason") or "")
+        self.running = False
 
     def snapshot(self, sol_balance: Optional[float] = None) -> Dict[str, Any]:
         self.roll_day()
@@ -195,6 +300,10 @@ class AutoTrader:
         return {
             "status": self.status_label(),
             "running": self.running,
+            "desired_running": self.desired_running,
+            "started_at": self.started_at,
+            "last_heartbeat": self.last_heartbeat,
+            "pause_reason": self.pause_reason,
             "secrets_ready": secrets_ready(),
             "burner_pubkey": burner_pubkey(),
             "owner_configured": bool(owner_wallet()),
@@ -203,6 +312,12 @@ class AutoTrader:
             "positions": positions,
             "realized_today_sol": round(self.realized_today_sol, 6),
             "daily_loss_sol": round(self.daily_loss_sol, 6),
+            "wins": self.wins,
+            "losses": self.losses,
+            "total_trades": self.total_trades,
+            "win_rate": round((self.wins / self.total_trades) * 100.0, 1) if self.total_trades else 0.0,
+            "best_trade_pct": round(self.best_trade_pct, 2),
+            "history": list(reversed(self.history[-40:])),
             "log": list(self.log)[:40],
             "last_error": self.last_error,
         }
@@ -213,7 +328,12 @@ class AutoTrader:
             return "auto bot is paused"
         if not secrets_ready():
             return "burner secrets are not configured"
+        if time.time() < self.pause_until:
+            return self.pause_reason or "consecutive-loss cooldown"
         if self.daily_loss_sol >= float(self.config["daily_loss_limit_sol"]):
+            self.running = False
+            self.desired_running = False
+            self.pause_reason = "daily loss limit reached"
             return "daily loss limit reached"
         if len(self.positions) >= int(self.config["max_open_positions"]):
             return "max open positions"
@@ -243,8 +363,17 @@ class AutoTrader:
             return "mint cooldown"
         if mint in self.positions:
             return "already open"
+        creator = str(row.get("creator") or "")
+        blocked = self.blocked_creators.get(creator)
+        if creator and blocked and now - float(blocked) < float(self.config["creator_cooldown_sec"]):
+            return "creator cooldown"
         if row.get("verdict") != "PASSED":
             return "not passed"
+        if float(row.get("score") or 0) < float(self.config["min_analyst_score"]):
+            return "score below minimum"
+        bonding = float(row.get("bonding_pct") or 0)
+        if bonding < float(self.config["min_bonding_pct"]) or bonding > float(self.config["max_bonding_pct"]):
+            return "bonding window"
         if row.get("holder_warning") or row.get("sniper_risk"):
             return "anti-rug flag"
         if mcap_sol < float(self.config["min_mcap_sol"]) or mcap_sol > float(self.config["max_mcap_sol"]):
@@ -260,9 +389,9 @@ class AutoTrader:
             return "weak momentum"
         return None
 
-    def open_position(self, mint: str, symbol: str, entry_sol: float, price: float, token_amount: float) -> None:
+    def open_position(self, mint: str, symbol: str, entry_sol: float, price: float, token_amount: float, creator: str = "") -> None:
         self.positions[mint] = {
-            "mint": mint, "symbol": symbol, "entry_sol": entry_sol, "token_amount": token_amount,
+            "mint": mint, "symbol": symbol, "creator": creator, "entry_sol": entry_sol, "token_amount": token_amount,
             "entry_price": price, "live_price": price, "peak_price": price,
             "pnl_pct": 0.0, "peak_pnl_pct": 0.0, "opened_at": time.time(), "partial_tp_done": False,
         }
@@ -293,9 +422,14 @@ class AutoTrader:
             return {"pct": float(cfg["partial_tp_sell_pct"]), "reason": "Partial Take Profit"}
         if pnl >= float(cfg["full_tp_pct"]):
             return {"pct": 100.0, "reason": "Full Take Profit"}
-        if peak >= float(cfg["trail_activate_pct"]) and pnl <= peak - float(cfg["trail_drop_pct"]):
-            return {"pct": 100.0, "reason": "Trailing Stop"}
-        if age >= float(cfg["max_hold_sec"]) and pnl < float(cfg["partial_tp_pct"]):
+        trail = float(cfg.get("trailing_stop_pct") or cfg["trail_drop_pct"])
+        if pnl > 0 and peak > 0:
+            peak_price = float(p.get("peak_price") or 0)
+            live = float(p.get("live_price") or 0)
+            if peak_price > 0 and live <= peak_price * (1.0 - trail / 100.0):
+                return {"pct": 100.0, "reason": "Trailing Stop"}
+        hold = float(cfg.get("max_hold_minutes") or 15) * 60.0
+        if age >= hold and pnl < float(cfg["partial_tp_pct"]):
             return {"pct": 100.0, "reason": "Max Hold Time"}
         return None
 
@@ -307,8 +441,16 @@ class AutoTrader:
         cost = float(p["entry_sol"]) * frac
         pnl = proceeds_sol - cost
         self.realized_today_sol += pnl
-        if pnl < 0:
+        pnl_pct = (pnl / cost * 100.0) if cost else 0.0
+        self.total_trades += 1
+        if pnl >= 0:
+            self.wins += 1
+            self.consecutive_losses = 0
+        else:
+            self.losses += 1
             self.daily_loss_sol += abs(pnl)
+            self.consecutive_losses += 1
+        self.best_trade_pct = max(self.best_trade_pct, pnl_pct)
         if frac >= 0.999:
             self.positions.pop(mint, None)
         else:
@@ -316,6 +458,26 @@ class AutoTrader:
             p["entry_sol"] = float(p["entry_sol"]) * (1.0 - frac)
             p["token_amount"] = float(p.get("token_amount") or 0) * (1.0 - frac)
         self.event("sell", f"AUTO SELL ${p['symbol']} | {reason} | {pnl:+.4f} SOL")
+        if pnl < 0 and ("Stop" in reason or "Rug" in reason):
+            self.block_creator(str(p.get("creator") or ""))
+        if self.consecutive_losses >= int(self.config["consecutive_loss_limit"]):
+            self.pause_until = time.time() + float(self.config["consecutive_loss_pause_sec"])
+            self.pause_reason = "consecutive-loss cooldown"
+            self.event("risk", "Paused new buys after consecutive losses")
         if self.daily_loss_sol >= float(self.config["daily_loss_limit_sol"]):
             self.running = False
+            self.desired_running = False
+            self.pause_reason = "daily loss limit reached"
             self.event("risk", "Daily loss limit reached — new buys paused, exits stay active")
+
+    def record_trade(self, side: str, mint: str, symbol: str, signature: str, sol: float, reason: str = "") -> None:
+        self.history.append({
+            "t": time.time(), "side": side, "mint": mint, "symbol": symbol,
+            "signature": signature, "sol": sol, "reason": reason,
+            "solscan": f"https://solscan.io/tx/{signature}" if signature else "",
+        })
+        self.history = self.history[-100:]
+
+    def block_creator(self, creator: str) -> None:
+        if creator:
+            self.blocked_creators[creator] = time.time()

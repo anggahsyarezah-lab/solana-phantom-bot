@@ -66,6 +66,7 @@ from live import (
     sniper_heuristic,
     utc_day,
 )
+from auto_store import load_state, save_state
 from auto_trader import (
     AutoTrader,
     build_sol_transfer,
@@ -93,6 +94,7 @@ TOKEN_DECIMALS = 1_000_000.0
 PUMP_TOTAL_SUPPLY = 1_000_000_000.0
 SOL_MINT = "So11111111111111111111111111111111111111112"
 APP_VERSION = "1.0.0"
+SERVER_STARTED = time.time()
 
 
 def load_env(path: Path) -> None:
@@ -1064,6 +1066,13 @@ async def _burner_sol() -> float:
     return int(r["value"]) / LAMPORTS
 
 
+def persist_auto() -> None:
+    try:
+        save_state(auto.persist_payload())
+    except Exception as e:
+        log.debug("auto persist failed %s", type(e).__name__)
+
+
 async def _simulate_and_send(signed: bytes) -> str:
     b64 = base64.b64encode(signed).decode()
     sim = await _rpc("simulateTransaction", [b64, {"encoding": "base64", "sigVerify": True, "commitment": "confirmed"}])
@@ -1072,6 +1081,23 @@ async def _simulate_and_send(signed: bytes) -> str:
         raise RuntimeError(f"simulation failed: {err}")
     sig = await _rpc("sendTransaction", [b64, {"encoding": "base64", "skipPreflight": False, "preflightCommitment": "confirmed"}])
     return str(sig)
+
+
+async def _execute_swap(action: str, mint: str, amount: Any, denom_sol: bool) -> str:
+    pk = burner_pubkey()
+    last_err = "swap failed"
+    for _attempt in range(3):
+        try:
+            unsigned = await _build_unsigned_for(
+                pk, action, mint, amount, denom_sol,
+                float(auto.config["slippage_pct"]), float(auto.config["priority_fee_sol"]),
+            )
+            signed = await asyncio.to_thread(sign_unsigned_tx, unsigned)
+            return await _simulate_and_send(signed)
+        except Exception as e:
+            last_err = type(e).__name__
+            await asyncio.sleep(0.6)
+    raise RuntimeError(last_err)
 
 
 async def _build_unsigned_for(pubkey: str, action: str, mint: str, amount: Any, denom_sol: bool,
@@ -1110,13 +1136,48 @@ async def _auto_sell(mint: str, pct: float, reason: str) -> None:
     if not pk or mint not in auto.positions:
         return
     pos = auto.positions[mint]
-    unsigned = await _build_unsigned_for(pk, "sell", mint, f"{pct:g}%", False,
-                                         float(auto.config["slippage_pct"]), float(auto.config["priority_fee_sol"]))
-    signed = await asyncio.to_thread(sign_unsigned_tx, unsigned)
-    sig = await _simulate_and_send(signed)
+    sig = await _execute_swap("sell", mint, f"{pct:g}%", False)
     proceeds = float(pos["entry_sol"]) * (1.0 + float(pos.get("pnl_pct") or 0) / 100.0) * (pct / 100.0)
     auto.close_position(mint, proceeds, reason, pct)
+    auto.record_trade("sell", mint, str(pos.get("symbol") or "?"), sig, proceeds, reason)
     auto.event("tx", f"sold via {sig[:8]}…")
+    persist_auto()
+
+
+async def reconcile_auto_positions() -> None:
+    pk = burner_pubkey()
+    if not pk:
+        return
+    try:
+        accounts = await _wallet_token_accounts(pk)
+    except Exception:
+        return
+    held = {a["mint"]: a for a in accounts if float(a.get("amount") or 0) > 0}
+    for mint, acc in held.items():
+        if mint in auto.positions:
+            auto.positions[mint]["token_amount"] = float(acc.get("amount") or 0)
+            continue
+        local = bot.tokens.get(mint) or {}
+        price = float(local.get("price_sol") or 0) or 0.0
+        auto.positions[mint] = {
+            "mint": mint,
+            "symbol": ((local.get("row") or {}).get("symbol") or mint[:4]),
+            "entry_sol": 0.0,
+            "token_amount": float(acc.get("amount") or 0),
+            "entry_price": price or 1e-12,
+            "live_price": price,
+            "peak_price": price,
+            "pnl_pct": 0.0,
+            "peak_pnl_pct": 0.0,
+            "opened_at": time.time(),
+            "partial_tp_done": False,
+            "reconciled": True,
+        }
+        auto.event("sync", f"Reconciled on-chain position {mint[:4]}…")
+    for mint in list(auto.positions.keys()):
+        if mint not in held:
+            auto.positions.pop(mint, None)
+            auto.event("sync", f"Removed closed position {mint[:4]}…")
 
 
 async def auto_engine_loop() -> None:
@@ -1124,6 +1185,10 @@ async def auto_engine_loop() -> None:
         await asyncio.sleep(2.0)
         try:
             auto.roll_day()
+            auto.last_heartbeat = time.time()
+            if int(auto.last_heartbeat) % 30 < 2:
+                await reconcile_auto_positions()
+            persist_auto()
             # Always manage exits, even when buys are paused.
             for mint, pos in list(auto.positions.items()):
                 info = bot.tokens.get(mint)
@@ -1150,7 +1215,9 @@ async def auto_engine_loop() -> None:
                     info = bot.tokens.get(mint)
                     if not info:
                         continue
-                    row = info["row"]
+                    row = dict(info["row"])
+                    row["bonding_pct"] = info.get("bonding_pct", row.get("bonding_pct") or 0)
+                    row["creator"] = row.get("creator") or getattr(info.get("ti"), "creator", "")
                     price = float(info.get("price_sol") or 0)
                     mcap = float(info.get("mcap_sol") or 0)
                     if row.get("verdict") == "PASSED" and price > 0:
@@ -1164,14 +1231,11 @@ async def auto_engine_loop() -> None:
             amount = float(auto.config["buy_amount_sol"])
             if amount > float(auto.config["buy_amount_ceiling_sol"]):
                 amount = float(auto.config["buy_amount_ceiling_sol"])
-            pk = burner_pubkey()
-            unsigned = await _build_unsigned_for(pk, "buy", mint, amount, True,
-                                                 float(auto.config["slippage_pct"]),
-                                                 float(auto.config["priority_fee_sol"]))
-            signed = await asyncio.to_thread(sign_unsigned_tx, unsigned)
-            sig = await _simulate_and_send(signed)
-            auto.open_position(mint, str(row.get("symbol") or "?"), amount, price, 0.0)
+            sig = await _execute_swap("buy", mint, amount, True)
+            auto.open_position(mint, str(row.get("symbol") or "?"), amount, price, 0.0, str(row.get("creator") or ""))
+            auto.record_trade("buy", mint, str(row.get("symbol") or "?"), sig, amount, "entry")
             auto.event("tx", f"bought via {sig[:8]}…")
+            persist_auto()
         except Exception as e:
             auto.last_error = type(e).__name__
             log.debug("auto engine error %s", type(e).__name__)
@@ -1180,6 +1244,24 @@ async def auto_engine_loop() -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     bot.event("feed", "ApexPump started (SIM paper trading; Phantom swaps are signed only in Phantom)")
+    try:
+        auto.restore(load_state())
+        await reconcile_auto_positions()
+        auto.roll_day()
+        loss_breached = auto.daily_loss_sol >= float(auto.config["daily_loss_limit_sol"])
+        if auto.desired_running and secrets_ready() and not loss_breached:
+            auto.running = True
+            if not auto.started_at:
+                auto.started_at = time.time()
+            auto.event("ctrl", "AUTO BOT resumed after server start")
+        elif auto.desired_running and loss_breached:
+            auto.desired_running = False
+            auto.running = False
+            auto.pause_reason = "daily loss limit reached"
+        persist_auto()
+    except Exception as e:
+        auto.last_error = type(e).__name__
+        log.warning("auto restore failed: %s", type(e).__name__)
     bot.tasks = [
         asyncio.create_task(live_feed_loop()),
         asyncio.create_task(rpc_poll_loop()),
@@ -1328,7 +1410,19 @@ async def api_state(request: Request):
 
 @app.get("/api/health")
 async def api_health():
-    return {"ok": True, "app": "ApexPump", "version": APP_VERSION, "feed_source": bot.feed_source}
+    return {
+        "ok": True,
+        "app": "ApexPump",
+        "version": APP_VERSION,
+        "feed_source": bot.feed_source,
+        "auto_running": bool(auto.running),
+        "uptime_s": int(time.time() - SERVER_STARTED),
+    }
+
+
+@app.get("/healthz")
+async def healthz():
+    return {"ok": True, "auto_running": bool(auto.running), "uptime_s": int(time.time() - SERVER_STARTED)}
 
 
 @app.get("/api/auth/me")
@@ -2011,6 +2105,8 @@ async def api_auto_status(request: Request):
             sol = None
     snap = auto.snapshot(sol)
     snap.pop("private_key", None)
+    snap["uptime_s"] = int(time.time() - SERVER_STARTED)
+    snap["server_time"] = time.time()
     return {"ok": True, **snap}
 
 
@@ -2028,6 +2124,7 @@ async def api_auto_config(request: Request):
     except (TypeError, ValueError) as e:
         return JSONResponse({"ok": False, "error": f"invalid value: {e}"}, status_code=400)
     auto.event("ctrl", "Auto config updated")
+    persist_auto()
     return {"ok": True, "config": auto.config}
 
 
@@ -2043,7 +2140,11 @@ async def api_auto_start(request: Request):
         return JSONResponse({"ok": False, "error": "burner secrets are not configured", "status": "NEEDS SECRETS"},
                             status_code=409)
     auto.running = True
+    auto.desired_running = True
+    auto.started_at = time.time()
+    auto.pause_reason = ""
     auto.event("ctrl", "AUTO BOT STARTED")
+    persist_auto()
     return {"ok": True, "status": auto.status_label(), "running": True}
 
 
@@ -2056,7 +2157,9 @@ async def api_auto_stop(request: Request):
     if limited:
         return limited
     auto.running = False
+    auto.desired_running = False
     auto.event("ctrl", "AUTO BOT PAUSED")
+    persist_auto()
     return {"ok": True, "status": auto.status_label(), "running": False}
 
 
@@ -2069,6 +2172,8 @@ async def api_auto_panic(request: Request):
     if limited:
         return limited
     auto.running = False
+    auto.desired_running = False
+    persist_auto()
     sold = []
     errors = []
     for mint in list(auto.positions.keys()):
@@ -2078,7 +2183,27 @@ async def api_auto_panic(request: Request):
         except Exception as e:
             errors.append(type(e).__name__)
     auto.event("ctrl", f"PANIC SELL ALL ({len(sold)} closed)")
+    persist_auto()
     return {"ok": True, "sold": len(sold), "errors": errors, "status": auto.status_label()}
+
+
+@app.post("/api/auto/sell")
+async def api_auto_sell(request: Request):
+    wallet, err = _require_owner(request)
+    if err:
+        return err
+    limited = _check_rate(request, "auto", 8, 6)
+    if limited:
+        return limited
+    body = await _json_body(request)
+    mint = str(body.get("mint") or "")
+    if mint not in auto.positions:
+        return JSONResponse({"ok": False, "error": "position not found"}, status_code=404)
+    try:
+        await _auto_sell(mint, 100.0, "Manual Sell Now")
+    except Exception as e:
+        return JSONResponse({"ok": False, "error": f"sell failed: {type(e).__name__}"}, status_code=502)
+    return {"ok": True, "mint": mint}
 
 
 @app.post("/api/auto/withdraw")
