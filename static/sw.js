@@ -1,6 +1,6 @@
 /* ApexPump service worker: caches the app shell. API + WebSocket always go to network. */
 const CACHE = "apexpump-v1";
-const SHELL = ["/", "/manifest.json", "/static/manifest.json", "/static/icon-192.png", "/static/icon-512.png"];
+const SHELL = ["/", "/manifest.json", "/static/manifest.json", "/static/icon-192.png", "/static/icon-512.png", "/static/solana-web3.iife.min.js"];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));
