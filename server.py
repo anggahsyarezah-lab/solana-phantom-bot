@@ -66,6 +66,16 @@ from live import (
     sniper_heuristic,
     utc_day,
 )
+from auto_trader import (
+    AutoTrader,
+    build_sol_transfer,
+    burner_pubkey,
+    clamp_auto_config,
+    load_burner_keypair,
+    owner_wallet,
+    secrets_ready,
+    sign_unsigned_tx,
+)
 from paper_trader import PaperSettings, PaperTrader
 
 try:
@@ -679,6 +689,7 @@ class Bot:
 
 
 bot = Bot()
+auto = AutoTrader()
 
 
 # ============================================================ SOL price
@@ -1037,6 +1048,135 @@ async def broadcast_loop() -> None:
             log.debug("broadcast error %s", e)
 
 
+async def _rpc(method: str, params: list, timeout: float = 8.0) -> Any:
+    res = await asyncio.to_thread(_http_json, SOLANA_RPC_URL,
+                                  {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}, timeout)
+    if "error" in res:
+        raise RuntimeError(str(res["error"])[:200])
+    return res.get("result")
+
+
+async def _burner_sol() -> float:
+    pk = burner_pubkey()
+    if not pk:
+        return 0.0
+    r = await _rpc("getBalance", [pk, {"commitment": "confirmed"}])
+    return int(r["value"]) / LAMPORTS
+
+
+async def _simulate_and_send(signed: bytes) -> str:
+    b64 = base64.b64encode(signed).decode()
+    sim = await _rpc("simulateTransaction", [b64, {"encoding": "base64", "sigVerify": True, "commitment": "confirmed"}])
+    err = ((sim or {}).get("value") or {}).get("err")
+    if err is not None:
+        raise RuntimeError(f"simulation failed: {err}")
+    sig = await _rpc("sendTransaction", [b64, {"encoding": "base64", "skipPreflight": False, "preflightCommitment": "confirmed"}])
+    return str(sig)
+
+
+async def _build_unsigned_for(pubkey: str, action: str, mint: str, amount: Any, denom_sol: bool,
+                              slippage: float, priority_fee: float) -> bytes:
+    info = bot.tokens.get(mint, {})
+    graduated = bool(info.get("complete"))
+    order = ["jupiter", "pumpportal"] if graduated else ["pumpportal", "jupiter"]
+    last_err = "no swap source"
+    for src in order:
+        try:
+            if src == "pumpportal":
+                return await asyncio.to_thread(_build_pumpportal, pubkey, action, mint, amount, denom_sol,
+                                               slippage, priority_fee, "auto")
+            if isinstance(amount, str) and str(amount).endswith("%"):
+                pct = float(str(amount).strip().rstrip("%"))
+                bal = await _rpc("getTokenAccountsByOwner",
+                                 [pubkey, {"mint": mint}, {"encoding": "jsonParsed", "commitment": "confirmed"}])
+                raw_total = sum(int(a["account"]["data"]["parsed"]["info"]["tokenAmount"]["amount"])
+                                for a in (bal or {}).get("value", []))
+                amount_raw = int(raw_total * max(0.0, min(100.0, pct)) / 100.0)
+            elif denom_sol:
+                amount_raw = int(float(amount) * LAMPORTS)
+            else:
+                amount_raw = int(float(amount) * TOKEN_DECIMALS)
+            if amount_raw <= 0:
+                raise RuntimeError("token balance is zero")
+            j = await asyncio.to_thread(_build_jupiter, pubkey, action, mint, amount_raw, slippage, priority_fee)
+            return j["tx"]
+        except Exception as e:
+            last_err = f"{src}: {str(e)[:160]}"
+    raise RuntimeError(last_err)
+
+
+async def _auto_sell(mint: str, pct: float, reason: str) -> None:
+    pk = burner_pubkey()
+    if not pk or mint not in auto.positions:
+        return
+    pos = auto.positions[mint]
+    unsigned = await _build_unsigned_for(pk, "sell", mint, f"{pct:g}%", False,
+                                         float(auto.config["slippage_pct"]), float(auto.config["priority_fee_sol"]))
+    signed = await asyncio.to_thread(sign_unsigned_tx, unsigned)
+    sig = await _simulate_and_send(signed)
+    proceeds = float(pos["entry_sol"]) * (1.0 + float(pos.get("pnl_pct") or 0) / 100.0) * (pct / 100.0)
+    auto.close_position(mint, proceeds, reason, pct)
+    auto.event("tx", f"sold via {sig[:8]}…")
+
+
+async def auto_engine_loop() -> None:
+    while True:
+        await asyncio.sleep(2.0)
+        try:
+            auto.roll_day()
+            # Always manage exits, even when buys are paused.
+            for mint, pos in list(auto.positions.items()):
+                info = bot.tokens.get(mint)
+                price = float((info or {}).get("price_sol") or pos.get("live_price") or 0)
+                if price > 0:
+                    auto.mark_price(mint, price)
+                signal = auto.exit_signal(mint)
+                if signal and secrets_ready():
+                    try:
+                        await _auto_sell(mint, float(signal["pct"]), str(signal["reason"]))
+                    except Exception as e:
+                        auto.last_error = type(e).__name__
+                        auto.event("error", f"exit failed for ${pos.get('symbol')}: {type(e).__name__}")
+            if not auto.running or not secrets_ready():
+                continue
+            sol = await _burner_sol()
+            block = auto.buy_block(sol)
+            if block:
+                continue
+            # Confirmation / momentum scan over current PASSED tokens.
+            candidates = []
+            async with bot.lock:
+                for mint in list(bot.order)[:40]:
+                    info = bot.tokens.get(mint)
+                    if not info:
+                        continue
+                    row = info["row"]
+                    price = float(info.get("price_sol") or 0)
+                    mcap = float(info.get("mcap_sol") or 0)
+                    if row.get("verdict") == "PASSED" and price > 0:
+                        auto.note_candidate(mint, row, price, mcap)
+                        reason = auto.entry_ready(mint, row, price, mcap)
+                        if reason is None:
+                            candidates.append((mint, row, price))
+            if not candidates:
+                continue
+            mint, row, price = candidates[0]
+            amount = float(auto.config["buy_amount_sol"])
+            if amount > float(auto.config["buy_amount_ceiling_sol"]):
+                amount = float(auto.config["buy_amount_ceiling_sol"])
+            pk = burner_pubkey()
+            unsigned = await _build_unsigned_for(pk, "buy", mint, amount, True,
+                                                 float(auto.config["slippage_pct"]),
+                                                 float(auto.config["priority_fee_sol"]))
+            signed = await asyncio.to_thread(sign_unsigned_tx, unsigned)
+            sig = await _simulate_and_send(signed)
+            auto.open_position(mint, str(row.get("symbol") or "?"), amount, price, 0.0)
+            auto.event("tx", f"bought via {sig[:8]}…")
+        except Exception as e:
+            auto.last_error = type(e).__name__
+            log.debug("auto engine error %s", type(e).__name__)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     bot.event("feed", "ApexPump started (SIM paper trading; Phantom swaps are signed only in Phantom)")
@@ -1046,6 +1186,7 @@ async def lifespan(app: FastAPI):
         asyncio.create_task(sol_price_loop()),
         asyncio.create_task(goplus_worker()),
         asyncio.create_task(holder_worker()),
+        asyncio.create_task(auto_engine_loop()),
         asyncio.create_task(maintenance_loop()),
         asyncio.create_task(broadcast_loop()),
     ]
@@ -1126,6 +1267,20 @@ def _too_many() -> JSONResponse:
 
 def _require_wallet(request: Request) -> Optional[str]:
     return _session_wallet(request)
+
+
+def _forbidden_owner() -> JSONResponse:
+    return JSONResponse({"ok": False, "error": "owner wallet required"}, status_code=403)
+
+
+def _require_owner(request: Request) -> Tuple[Optional[str], Optional[JSONResponse]]:
+    wallet = _require_wallet(request)
+    if not wallet:
+        return None, _unauthorized()
+    owner = owner_wallet()
+    if not owner or wallet != owner:
+        return None, _forbidden_owner()
+    return wallet, None
 
 
 def _check_rate(request: Request, bucket: str, ip_limit: int, sess_limit: int, window: float = 60.0) -> Optional[JSONResponse]:
@@ -1830,6 +1985,129 @@ async def api_live_fill(request: Request):
     sess.live_fills.append({"t": time.time(), "mint": mint, "action": action, "sol": sol_amount, "tokens": token_amount})
     sess.live_fills = sess.live_fills[-100:]
     return {"ok": True, "daily_loss_sol": sess.daily_loss_sol, "cost_basis": sess.cost_basis.get(mint)}
+
+
+@app.get("/api/auto/status")
+async def api_auto_status(request: Request):
+    wallet, err = _require_owner(request)
+    if err:
+        return err
+    limited = _check_rate(request, "auto", 30, 20)
+    if limited:
+        return limited
+    sol = None
+    if burner_pubkey():
+        try:
+            sol = await _burner_sol()
+        except Exception:
+            sol = None
+    snap = auto.snapshot(sol)
+    snap.pop("private_key", None)
+    return {"ok": True, **snap}
+
+
+@app.post("/api/auto/config")
+async def api_auto_config(request: Request):
+    wallet, err = _require_owner(request)
+    if err:
+        return err
+    limited = _check_rate(request, "auto", 20, 10)
+    if limited:
+        return limited
+    body = await _json_body(request)
+    try:
+        auto.config = clamp_auto_config(body, auto.config)
+    except (TypeError, ValueError) as e:
+        return JSONResponse({"ok": False, "error": f"invalid value: {e}"}, status_code=400)
+    auto.event("ctrl", "Auto config updated")
+    return {"ok": True, "config": auto.config}
+
+
+@app.post("/api/auto/start")
+async def api_auto_start(request: Request):
+    wallet, err = _require_owner(request)
+    if err:
+        return err
+    limited = _check_rate(request, "auto", 10, 6)
+    if limited:
+        return limited
+    if not secrets_ready():
+        return JSONResponse({"ok": False, "error": "burner secrets are not configured", "status": "NEEDS SECRETS"},
+                            status_code=409)
+    auto.running = True
+    auto.event("ctrl", "AUTO BOT STARTED")
+    return {"ok": True, "status": auto.status_label(), "running": True}
+
+
+@app.post("/api/auto/stop")
+async def api_auto_stop(request: Request):
+    wallet, err = _require_owner(request)
+    if err:
+        return err
+    limited = _check_rate(request, "auto", 10, 6)
+    if limited:
+        return limited
+    auto.running = False
+    auto.event("ctrl", "AUTO BOT PAUSED")
+    return {"ok": True, "status": auto.status_label(), "running": False}
+
+
+@app.post("/api/auto/panic")
+async def api_auto_panic(request: Request):
+    wallet, err = _require_owner(request)
+    if err:
+        return err
+    limited = _check_rate(request, "auto", 6, 4)
+    if limited:
+        return limited
+    auto.running = False
+    sold = []
+    errors = []
+    for mint in list(auto.positions.keys()):
+        try:
+            await _auto_sell(mint, 100.0, "Panic Sell All")
+            sold.append(mint)
+        except Exception as e:
+            errors.append(type(e).__name__)
+    auto.event("ctrl", f"PANIC SELL ALL ({len(sold)} closed)")
+    return {"ok": True, "sold": len(sold), "errors": errors, "status": auto.status_label()}
+
+
+@app.post("/api/auto/withdraw")
+async def api_auto_withdraw(request: Request):
+    wallet, err = _require_owner(request)
+    if err:
+        return err
+    limited = _check_rate(request, "auto", 6, 4)
+    if limited:
+        return limited
+    if not _csrf_ok(request):
+        return JSONResponse({"ok": False, "error": "cross-site request blocked"}, status_code=403)
+    body = await _json_body(request)
+    if any(k in body for k in ("destination", "to", "address", "owner", "privateKey", "secretKey", "seed")):
+        return JSONResponse({"ok": False, "error": "withdraw destination is fixed to the owner wallet"}, status_code=400)
+    if not secrets_ready():
+        return JSONResponse({"ok": False, "error": "burner secrets are not configured"}, status_code=409)
+    dest = owner_wallet()
+    full = bool(body.get("fullSweep"))
+    kp = load_burner_keypair()
+    if kp is None:
+        return JSONResponse({"ok": False, "error": "burner wallet is not configured"}, status_code=409)
+    try:
+        bal = await _rpc("getBalance", [str(kp.pubkey()), {"commitment": "confirmed"}])
+        lamports = int(bal["value"])
+        reserve = 0 if full else int(float(auto.config["min_sol_reserve"]) * LAMPORTS)
+        send = lamports - reserve - 5000
+        if send <= 0:
+            return JSONResponse({"ok": False, "error": "not enough SOL to withdraw after reserve"}, status_code=400)
+        bh = await _rpc("getLatestBlockhash", [{"commitment": "confirmed"}])
+        blockhash = ((bh or {}).get("value") or {}).get("blockhash")
+        signed = await asyncio.to_thread(build_sol_transfer, kp, dest, send, blockhash)
+        sig = await _simulate_and_send(signed)
+    except Exception as e:
+        return JSONResponse({"ok": False, "error": f"withdraw failed: {type(e).__name__}"}, status_code=502)
+    auto.event("ctrl", f"Withdrew {send / LAMPORTS:.4f} SOL to owner wallet")
+    return {"ok": True, "signature": sig, "lamports": send, "destination": dest}
 
 
 @app.websocket("/ws")
