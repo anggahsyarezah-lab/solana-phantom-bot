@@ -288,7 +288,7 @@
 
 <div class="toast" id="toast"></div>
 
-<script src="https://unpkg.com/@solana/web3.js@1.95.8/lib/index.iife.min.js" crossorigin="anonymous"></script>
+<script src="/static/solana-web3.iife.min.js"></script>
 <script>
 (function(){
 "use strict";
@@ -306,8 +306,22 @@ const pad = (n) => String(n).padStart(2,"0");
 function ageTxt(sec){ sec = Math.max(0, Math.round(sec||0)); if (sec<60) return sec+"s ago"; if (sec<3600) return Math.floor(sec/60)+"m ago"; return Math.floor(sec/3600)+"h ago"; }
 let toastT=null;
 function toast(msg, ms=2600){ const t=$("toast"); t.textContent=msg; t.style.display="block"; clearTimeout(toastT); toastT=setTimeout(()=>t.style.display="none", ms); }
-async function api(path, opts){ const r = await fetch(path, opts); let j=null; try{ j = await r.json(); }catch(e){} return {status:r.status, ok:r.ok, data:j}; }
+async function api(path, opts){ const r = await fetch(path, Object.assign({credentials:"include"}, opts||{})); let j=null; try{ j = await r.json(); }catch(e){} return {status:r.status, ok:r.ok, data:j}; }
 const post = (path, body) => api(path, {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(body||{})});
+function bytesToB64(bytes){ let s=""; const arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes); for (let i=0;i<arr.length;i++) s += String.fromCharCode(arr[i]); return btoa(s); }
+async function ensureSignedIn(){
+  const me = await api("/api/auth/me");
+  if (me.ok && me.data && me.data.authenticated && me.data.publicKey === state.phantom.pubkey) return true;
+  if (!state.phantom.provider || !state.phantom.pubkey) return false;
+  const n = await post("/api/auth/nonce", {publicKey: state.phantom.pubkey});
+  if (!n.ok || !n.data || !n.data.ok){ toast((n.data && n.data.error) || "Gagal meminta nonce sign-in"); return false; }
+  const encoded = new TextEncoder().encode(n.data.message);
+  const signed = await state.phantom.provider.signMessage(encoded, "utf8");
+  const sig = signed && signed.signature ? signed.signature : signed;
+  const v = await post("/api/auth/verify", {publicKey: state.phantom.pubkey, nonce: n.data.nonce, signature: bytesToB64(sig)});
+  if (!v.ok || !v.data || !v.data.ok){ toast((v.data && v.data.error) || "Sign-in Phantom gagal"); return false; }
+  return true;
+}
 
 // ---------------------------------------------------------------- clock
 setInterval(()=>{ const d=new Date(); $("clock").textContent = pad(d.getHours())+":"+pad(d.getMinutes())+":"+pad(d.getSeconds()); }, 1000);
@@ -402,7 +416,11 @@ $("feedList").addEventListener("click", async (e) => {
   const mint = c.dataset.mint;
   state.pinned = mint;
   $("pinTag").style.display = "";
-  try{ const r = await post("/api/active/" + encodeURIComponent(mint)); if (r.ok) { state.pinnedToken = r.data.token; renderToken(state.pinnedToken); } }catch(err){}
+  try{
+    let r = await post("/api/active/" + encodeURIComponent(mint));
+    if (!r.ok) r = await api("/api/token/" + encodeURIComponent(mint));
+    if (r.ok) { state.pinnedToken = r.data.token; renderToken(state.pinnedToken); }
+  }catch(err){}
   window.scrollTo({top: 0, behavior: "smooth"});
 });
 $("pinTag").addEventListener("click", () => { state.pinned = null; state.pinnedToken = null; $("pinTag").style.display = "none"; if (state.data) renderToken(state.data.active); });
@@ -504,10 +522,10 @@ $("tgSim").onclick = () => setMode("SIM");
 $("tgPh").onclick = () => setMode("PHANTOM");
 
 // ---------------------------------------------------------------- session controls
-$("btnStart").onclick = async () => { await post("/api/start"); toast("Session started"); poll2(); };
-$("btnPause").onclick = async () => { await post("/api/pause"); toast("Session paused"); poll2(); };
+$("btnStart").onclick = async () => { if (!(await ensureSignedIn())) { toast("Connect Phantom dulu untuk mulai sesi"); return; } await post("/api/start"); toast("Session started"); poll2(); };
+$("btnPause").onclick = async () => { if (!(await ensureSignedIn())) { toast("Connect Phantom dulu"); return; } await post("/api/pause"); toast("Session paused"); poll2(); };
 async function poll2(){ try{ const r = await api("/api/state"); if (r.ok) applyState(r.data); }catch(e){} }
-$("btnSummary").onclick = () => openSummary(false);
+$("btnSummary").onclick = async () => { if (!(await ensureSignedIn())) { toast("Connect Phantom dulu untuk melihat summary"); return; } openSummary(false); };
 
 async function openSummary(stopped){
   const r = stopped ? await post("/api/stop") : await api("/api/summary");
@@ -531,14 +549,15 @@ async function openSummary(stopped){
   poll2();
 }
 $("smClose").onclick = () => $("summaryModal").classList.remove("show");
-$("smStop").onclick = () => openSummary(true);
-$("smReset").onclick = async () => { await post("/api/reset"); $("summaryModal").classList.remove("show"); toast("New session started ($50 SIM)"); poll2(); };
+$("smStop").onclick = async () => { if (!(await ensureSignedIn())) return; openSummary(true); };
+$("smReset").onclick = async () => { if (!(await ensureSignedIn())) return; await post("/api/reset"); $("summaryModal").classList.remove("show"); toast("New session started ($50 SIM)"); poll2(); };
 $("summaryModal").addEventListener("click", (e) => { if (e.target === $("summaryModal")) $("summaryModal").classList.remove("show"); });
 
 // ---------------------------------------------------------------- settings
 function sw(id, on){ $(id).className = "switch" + (on ? " on" : ""); $(id).dataset.on = on ? "1" : "0"; }
 ["setWait","setMayhem","setSerial","setGoplus"].forEach(id => $(id).onclick = () => sw(id, $(id).dataset.on !== "1"));
-$("btnSettings").onclick = () => {
+$("btnSettings").onclick = async () => {
+  if (!(await ensureSignedIn())) { toast("Connect Phantom dulu untuk mengubah settings"); return; }
   const f = (state.data && state.data.filters) || {}, p = (state.data && state.data.paper && state.data.paper.settings) || {};
   sw("setWait", !!f.wait_for_traction); sw("setMayhem", !!f.reject_mayhem_mode); sw("setSerial", !!f.serial_dev_hard_reject); sw("setGoplus", !!f.goplus_enabled);
   $("setMinBond").value = f.min_bonding_pct; $("setMaxBond").value = f.max_bonding_pct; $("setDev").value = f.max_dev_buy_pct;
@@ -553,6 +572,7 @@ $("setSave").onclick = async () => {
       min_bonding_pct: $("setMinBond").value, max_bonding_pct: $("setMaxBond").value, max_dev_buy_pct: $("setDev").value },
     paper: { take_profit_pct: $("setTP").value, stop_loss_pct: $("setSL").value } };
   const sl = parseFloat($("setSlip").value); if (sl > 0){ state.slippage = sl; localStorage.setItem("apx_slip", String(sl)); }
+  if (!(await ensureSignedIn())) { toast("Connect Phantom dulu"); return; }
   const r = await post("/api/settings", body);
   toast(r.ok ? "Settings saved" : "Settings error");
   $("settingsModal").classList.remove("show"); poll2();
@@ -607,6 +627,7 @@ async function connectPhantom(){
     state.phantom.provider = provider;
     state.phantom.pubkey = (resp && resp.publicKey ? resp.publicKey : provider.publicKey).toString();
     setMode("PHANTOM");
+    if (!(await ensureSignedIn())) return;
     await fetchBalance();
     toast("Phantom connected: " + short(state.phantom.pubkey));
   }catch(e){ toast("Koneksi Phantom dibatalkan / gagal"); }
@@ -625,7 +646,10 @@ function initPhantom(){
     // silently reconnect if previously trusted
     provider.connect({ onlyIfTrusted: true }).then(async (resp) => {
       state.phantom.pubkey = (resp && resp.publicKey ? resp.publicKey : provider.publicKey).toString();
-      refreshWalletBtn(); await fetchBalance();
+      refreshWalletBtn();
+      const me = await api("/api/auth/me");
+      if (!(me.ok && me.data && me.data.authenticated)) await ensureSignedIn();
+      await fetchBalance();
     }).catch(() => {});
   }
   refreshWalletBtn();
@@ -643,6 +667,7 @@ async function phantomSwap(action){
   const provider = getProvider();
   if (!provider){ txMsg('Phantom tidak terdeteksi. <a href="'+phantomDeepLink()+'">Open in Phantom App</a> lalu hubungkan wallet.'); return; }
   if (!state.phantom.pubkey){ await connectPhantom(); if (!state.phantom.pubkey) return; }
+  if (!(await ensureSignedIn())){ txMsg('<span class="red">Sign-in Phantom diperlukan sebelum swap.</span>'); return; }
   if (!window.solanaWeb3 || !window.solanaWeb3.VersionedTransaction){
     txMsg('<span class="red">Library @solana/web3.js gagal dimuat (offline / CDN diblokir). Cek koneksi internet lalu muat ulang halaman.</span>'); return;
   }

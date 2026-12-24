@@ -44,6 +44,15 @@ from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from auth import (
+    COOKIE_NAME,
+    NonceStore,
+    RateLimiter,
+    decode_signature,
+    mint_session_cookie,
+    read_session_cookie,
+    verify_ed25519,
+)
 from filters import CHECK_NAMES, FilterSettings, SevenCheckEngine, TokenInfo, bonding_progress_pct
 from paper_trader import PaperSettings, PaperTrader
 
@@ -258,6 +267,23 @@ def goplus_lookup(mint: str) -> Dict[str, Any]:
     return {"status": "ok", "risky": bool(flags), "flags": flags}
 
 
+# ============================================================ per-wallet session
+class WalletSession:
+    """Isolated SIM session, settings and Phantom log for one signed-in wallet."""
+
+    def __init__(self, pubkey: str) -> None:
+        self.pubkey = pubkey
+        self.filters = SevenCheckEngine(FilterSettings())
+        self.paper = PaperTrader(PaperSettings())
+        self.session_started = time.time()
+        self.session_running = True
+        self.phantom_log: List[Dict[str, Any]] = []
+        self.events: deque = deque(maxlen=80)
+
+    def event(self, kind: str, text: str) -> None:
+        self.events.appendleft({"t": time.time(), "kind": kind, "text": text})
+
+
 # ============================================================ Bot
 class Bot:
     def __init__(self) -> None:
@@ -276,12 +302,29 @@ class Bot:
         self.live_connected = False
         self.started = time.time()
         self.session_started = time.time()
-        self.session_running = True
+        self.session_running = False
         self.tasks: List[asyncio.Task] = []
         self.lock = asyncio.Lock()
         self.goplus_queue: "asyncio.Queue[str]" = asyncio.Queue(maxsize=500)
-        self.phantom_log: List[Dict[str, Any]] = []
+        self.wallets: Dict[str, WalletSession] = {}
         self.active_mint: Optional[str] = None
+
+    def wallet(self, pubkey: str) -> WalletSession:
+        sess = self.wallets.get(pubkey)
+        if sess is None:
+            sess = WalletSession(pubkey)
+            self.wallets[pubkey] = sess
+            if len(self.wallets) > 500:
+                oldest = next(iter(self.wallets))
+                if oldest != pubkey:
+                    self.wallets.pop(oldest, None)
+        return sess
+
+    def held_mints(self) -> Set[str]:
+        held: Set[str] = set()
+        for sess in self.wallets.values():
+            held.update(sess.paper.positions)
+        return held
 
     def event(self, kind: str, text: str) -> None:
         self.events.appendleft({"t": time.time(), "kind": kind, "text": text})
@@ -320,33 +363,45 @@ class Bot:
             row["passed_at"] = time.time()
             self.active_mint = mint
             self._try_sim_buy(mint)
-        elif v["verdict"] == "PASSED" and not row.get("action") and self.session_running:
+        elif v["verdict"] == "PASSED":
             self._try_sim_buy(mint)
+
+    def _wallet_verdict(self, sess: WalletSession, info: Dict[str, Any]) -> Dict[str, Any]:
+        return sess.filters.evaluate(
+            info["ti"], info["ctx"], bonding_pct=info.get("bonding_pct"),
+            goplus=info.get("goplus"), abnormal=info.get("abnormal", False),
+        )
 
     def _try_sim_buy(self, mint: str) -> None:
         info = self.tokens.get(mint)
-        if not info or not self.session_running:
+        if not info:
             return
         row = info["row"]
-        if row.get("action") == "BOUGHT" or mint in self.paper.traded_mints:
-            return
-        block = self.paper.can_open(mint)
-        if block is None:
-            pos = self.paper.open_position(row, info["price_sol"], self.sol_usd, row["feed"])
-            if pos:
-                row["action"] = "BOUGHT"
-                row["sim_entry_usd"] = pos["size_usd"]
-                self.event("buy", f"SIM BUY ${row['symbol']} | score {row['score']} | ${pos['size_usd']:.2f}")
-                if row["feed"] == FEED_LIVE and info.get("bonding_curve_key"):
-                    self.watch[mint] = {"curve": info["bonding_curve_key"], "until": time.time() + 3600, "kind": "pos"}
-            else:
-                row["action"] = "SKIP (balance)"
-        else:
-            row["action"] = f"SKIP ({block})"
+        bought = False
+        for sess in self.wallets.values():
+            if not sess.session_running:
+                continue
+            verdict = self._wallet_verdict(sess, info)
+            if verdict["verdict"] != "PASSED":
+                continue
+            if mint in sess.paper.traded_mints:
+                continue
+            block = sess.paper.can_open(mint)
+            if block is None:
+                pos = sess.paper.open_position(row, info["price_sol"], self.sol_usd, row["feed"])
+                if pos:
+                    bought = True
+                    sess.event("buy", f"SIM BUY ${row['symbol']} | score {verdict['score']} | ${pos['size_usd']:.2f}")
+                    if row["feed"] == FEED_LIVE and info.get("bonding_curve_key"):
+                        self.watch[mint] = {"curve": info["bonding_curve_key"], "until": time.time() + 3600, "kind": "pos"}
+        if bought:
+            row["action"] = "BOUGHT"
 
     def handle_new_token(self, t: TokenInfo, feed: str) -> Dict[str, Any]:
         now = time.time()
         ctx = self.filters.register(t, now)
+        for sess in self.wallets.values():
+            sess.filters.register(t, now)
         mcap_sol = t.market_cap_sol or (t.v_sol / t.v_tokens * PUMP_TOTAL_SUPPLY if t.v_tokens else 0.0)
         price_sol = (mcap_sol / PUMP_TOTAL_SUPPLY) if mcap_sol else ((t.v_sol / t.v_tokens) if t.v_tokens else 0.0)
         row: Dict[str, Any] = {
@@ -365,7 +420,7 @@ class Bot:
         self.order.appendleft(t.mint)
         if len(self.tokens) > 1500:
             for k in list(self.tokens.keys())[:500]:
-                if k not in self.paper.positions and k != self.active_mint:
+                if k not in self.held_mints() and k != self.active_mint:
                     self.tokens.pop(k, None)
         if self.filters.s.goplus_enabled and feed == FEED_LIVE:
             try:
@@ -398,10 +453,11 @@ class Bot:
             if ratio > 50.0 or (ratio < 0.02 and price_sol * PUMP_TOTAL_SUPPLY < 0.05):
                 info["anomaly"] = info.get("anomaly", 0) + 1
                 info["abnormal"] = True
-                if mint in self.paper.positions:
-                    tr = self.paper.close_position(mint, "Price Anomaly")
-                    if tr:
-                        self.on_closed(tr)
+                for sess in self.wallets.values():
+                    if mint in sess.paper.positions:
+                        tr = sess.paper.close_position(mint, "Price Anomaly")
+                        if tr:
+                            self.on_closed(tr, sess)
                 self.watch.pop(mint, None)
                 self._reevaluate(mint)
                 return
@@ -419,15 +475,16 @@ class Bot:
         info["complete"] = complete or info.get("complete", False)
         self._push_hist(info, time.time())
         row = info["row"]
-        if row["verdict"] in ("WAITING", "PASSED") or mint in self.paper.positions:
+        if row["verdict"] in ("WAITING", "PASSED") or mint in self.held_mints():
             self._reevaluate(mint)
-        trade = self.paper.on_price(mint, price_sol, complete=complete)
-        if trade:
-            self.on_closed(trade)
+        for sess in self.wallets.values():
+            trade = sess.paper.on_price(mint, price_sol, complete=complete)
+            if trade:
+                self.on_closed(trade, sess)
 
-    def on_closed(self, trade: Dict[str, Any]) -> None:
+    def on_closed(self, trade: Dict[str, Any], sess: Optional[WalletSession] = None) -> None:
         info = self.tokens.get(trade["mint"])
-        if info:
+        if info and sess is None:
             info["row"]["sim_result"] = {
                 "pnl_usd": trade["pnl_usd"], "pnl_pct": trade["pnl_pct"], "reason": trade["reason"],
                 "closed_at": trade["closed_at"],
@@ -437,8 +494,9 @@ class Bot:
         if w and w.get("kind") == "pos":
             w["kind"] = "scan"
             w["until"] = min(w["until"], time.time() + 300)
-        self.event("win" if trade["pnl_usd"] >= 0 else "loss",
-                   f"SIM SELL ${trade['symbol']} | {trade['reason']} | {trade['pnl_usd']:+.2f} USD ({trade['pnl_pct']:+.1f}%)")
+        target = sess.event if sess is not None else self.event
+        target("win" if trade["pnl_usd"] >= 0 else "loss",
+               f"SIM SELL ${trade['symbol']} | {trade['reason']} | {trade['pnl_usd']:+.2f} USD ({trade['pnl_pct']:+.1f}%)")
 
     def expire_waiting(self) -> None:
         now = time.time()
@@ -452,7 +510,7 @@ class Bot:
                 info["goplus"] = {"status": "error"}
                 self._reevaluate(mint)
 
-    def token_view(self, mint: str) -> Optional[Dict[str, Any]]:
+    def token_view(self, mint: str, pubkey: Optional[str] = None) -> Optional[Dict[str, Any]]:
         info = self.tokens.get(mint)
         if not info:
             return None
@@ -463,10 +521,11 @@ class Bot:
         row["age_sec"] = round(time.time() - info["created"], 0)
         row["history"] = info["hist"][-160:]
         row["complete"] = bool(info.get("complete", False))
-        pos = self.paper.positions.get(mint)
+        paper = self.wallets[pubkey].paper if pubkey and pubkey in self.wallets else None
+        pos = paper.positions.get(mint) if paper else None
         row["sim_open"] = bool(pos)
-        if pos:
-            exit_price = pos["last_price"] * (1.0 - self.paper._cost())
+        if pos and paper:
+            exit_price = pos["last_price"] * (1.0 - paper._cost())
             size = pos["size_usd"]
             val = pos["qty"] * exit_price * pos.get("sol_usd_now", pos["sol_usd_entry"])
             row["sim_pnl_pct"] = round((exit_price / pos["entry_price"] - 1.0) * 100.0, 2)
@@ -474,8 +533,11 @@ class Bot:
             row["sim_size_usd"] = size
         return row
 
-    def state(self) -> Dict[str, Any]:
-        p = self.paper.snapshot()
+    def state(self, pubkey: Optional[str] = None) -> Dict[str, Any]:
+        sess = self.wallets.get(pubkey) if pubkey else None
+        paper = sess.paper if sess else self.paper
+        filters = sess.filters if sess else self.filters
+        p = paper.snapshot()
         feed = []
         now = time.time()
         for mint in list(self.order)[:70]:
@@ -483,15 +545,25 @@ class Bot:
             if not info:
                 continue
             r = dict(info["row"])
+            if sess:
+                verdict = self._wallet_verdict(sess, info)
+                r.update({
+                    "verdict": verdict["verdict"], "reason": verdict["reason"], "reasons": verdict["reasons"],
+                    "tag": verdict["tag"], "score": verdict["score"], "checks": verdict["checks"],
+                    "passed_checks": verdict["passed_checks"], "checks_label": verdict["checks_label"],
+                })
             r["market_cap_usd"] = round(info["mcap_sol"] * self.sol_usd, 0)
             r["bonding_pct"] = round(info.get("bonding_pct", 0.0), 2)
             r["age_sec"] = round(now - info["created"], 0)
             feed.append(r)
         if (self.active_mint is None or self.active_mint not in self.tokens) and feed:
             self.active_mint = feed[0]["mint"]
-        active = self.token_view(self.active_mint) if self.active_mint else None
-        stats = self.filters.stats()
+        active = self.token_view(self.active_mint, pubkey) if self.active_mint else None
+        stats = filters.stats() if sess else self.filters.stats()
         waiting = sum(1 for i in self.tokens.values() if i["row"]["verdict"] == "WAITING")
+        started = sess.session_started if sess else self.session_started
+        running = bool(sess and sess.session_running and sess.paper.running)
+        events = list(sess.events)[:30] if sess else list(self.events)[:30]
         return {
             "server_time": now,
             "app": "ApexPump",
@@ -501,24 +573,27 @@ class Bot:
             "trade_stream": self.trade_stream,
             "sol_usd": round(self.sol_usd, 4),
             "sol_usd_source": self.sol_usd_source,
+            "authenticated": bool(sess),
+            "wallet": pubkey if sess else None,
             "session": {
-                "running": self.session_running and self.paper.running,
-                "started_at": self.session_started,
-                "elapsed_sec": round(now - self.session_started, 0),
+                "running": running,
+                "started_at": started,
+                "elapsed_sec": round(now - started, 0),
             },
             "paper": p,
-            "filters": self.filters.s.to_dict(),
+            "filters": filters.s.to_dict(),
             "check_names": CHECK_NAMES,
             "stats": {**stats, "waiting": waiting, "trades": p["closed_count"] + p["active_positions"]},
             "feed": feed,
             "active": active,
-            "events": list(self.events)[:30],
+            "events": events,
             "custody": "non-custodial: transactions are signed only inside Phantom",
         }
 
-    def summary(self) -> Dict[str, Any]:
-        p = self.paper.snapshot()
-        stats = self.filters.stats()
+    def summary(self, pubkey: str) -> Dict[str, Any]:
+        sess = self.wallet(pubkey)
+        p = sess.paper.snapshot()
+        stats = sess.filters.stats()
         start = p["starting_balance_usd"]
         final = p["equity_usd"]
         return {
@@ -535,12 +610,12 @@ class Bot:
             "rejected": stats["rejected"],
             "rugs_blocked": stats["rugs_blocked"],
             "trades": p["closed_count"] + p["active_positions"],
-            "closed_trades": list(reversed(self.paper.closed[-100:])),
+            "closed_trades": list(reversed(sess.paper.closed[-100:])),
             "open_positions": p["positions"],
-            "session_elapsed_sec": round(time.time() - self.session_started, 0),
+            "session_elapsed_sec": round(time.time() - sess.session_started, 0),
             "reasons": stats["reasons"],
             "feed_source": self.feed_source,
-            "phantom_log": list(reversed(self.phantom_log)),
+            "phantom_log": list(reversed(sess.phantom_log)),
         }
 
     async def broadcast(self) -> None:
@@ -720,10 +795,11 @@ async def rpc_poll_loop() -> None:
             continue
         now = time.time()
         async with bot.lock:
+            held = bot.held_mints()
             for m in list(bot.watch.keys()):
-                if m not in bot.paper.positions and now > bot.watch[m]["until"]:
+                if m not in held and now > bot.watch[m]["until"]:
                     bot.watch.pop(m, None)
-            for m in bot.paper.positions:
+            for m in held:
                 if m not in bot.watch:
                     curve = bot.tokens.get(m, {}).get("bonding_curve_key")
                     if curve:
@@ -733,7 +809,7 @@ async def rpc_poll_loop() -> None:
                 if curve:
                     bot.watch[bot.active_mint] = {"curve": curve, "until": now + 120, "kind": "view"}
             items = [(m, w["curve"]) for m, w in bot.watch.items() if w.get("curve")]
-            items.sort(key=lambda mc: (mc[0] not in bot.paper.positions, mc[0] != bot.active_mint))
+            items.sort(key=lambda mc: (mc[0] not in held, mc[0] != bot.active_mint))
             items = items[:100]
         if not items:
             continue
@@ -757,10 +833,11 @@ async def rpc_poll_loop() -> None:
                     info = bot.tokens.get(mint)
                     if info:
                         info["abnormal"] = True
-                    if mint in bot.paper.positions:
-                        tr = bot.paper.close_position(mint, "Price Anomaly")
-                        if tr:
-                            bot.on_closed(tr)
+                    for sess in bot.wallets.values():
+                        if mint in sess.paper.positions:
+                            tr = sess.paper.close_position(mint, "Price Anomaly")
+                            if tr:
+                                bot.on_closed(tr, sess)
                     bot.watch.pop(mint, None)
                     continue
                 px = price_from_reserves(c["v_sol"], c["v_tokens"])  # raw units -> SOL per token
@@ -851,7 +928,7 @@ async def run_sim_feed(duration: float = 30.0, forever: bool = False) -> None:
             next_launch = now + random.uniform(0.8, 2.5)
             if len(sims) > 400:
                 for k in list(sims.keys())[:200]:
-                    if k not in bot.paper.positions:
+                    if k not in bot.held_mints():
                         sims.pop(k, None)
         if now >= next_price:
             async with bot.lock:
@@ -868,9 +945,10 @@ async def maintenance_loop() -> None:
     while True:
         await asyncio.sleep(1.0)
         async with bot.lock:
-            for tr in bot.paper.tick():
-                bot.on_closed(tr)
-            bot.paper.record_equity()
+            for sess in bot.wallets.values():
+                for tr in sess.paper.tick():
+                    bot.on_closed(tr, sess)
+                sess.paper.record_equity()
             bot.expire_waiting()
 
 
@@ -907,7 +985,14 @@ async def lifespan(app: FastAPI):
     await asyncio.gather(*bot.tasks, return_exceptions=True)
 
 
-app = FastAPI(title="ApexPump - Solana Phantom Mobile PWA", version=APP_VERSION, lifespan=lifespan)
+app = FastAPI(
+    title="ApexPump - Solana Phantom Mobile PWA",
+    version=APP_VERSION,
+    lifespan=lifespan,
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None,
+)
 
 
 # ------------------------------------------------------------------ static / PWA
@@ -930,32 +1015,57 @@ async def sw_root():
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 
-# ------------------------------------------------------------------ state & controls
-@app.get("/api/state")
-async def api_state():
-    async with bot.lock:
-        return JSONResponse(bot.state())
+# ------------------------------------------------------------------ auth / rate limits
+nonces = NonceStore()
+limiter = RateLimiter()
 
 
-@app.get("/api/health")
-async def api_health():
-    return {"ok": True, "app": "ApexPump", "version": APP_VERSION, "feed_source": bot.feed_source}
+def _client_ip(request: Request) -> str:
+    forwarded = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+    if forwarded:
+        return forwarded[:64]
+    return (request.client.host if request.client else "unknown")[:64]
 
 
-@app.post("/api/start")
-async def api_start():
-    bot.paper.running = True
-    bot.session_running = True
-    bot.event("ctrl", "Session STARTED")
-    return {"ok": True, "running": True, "halted_reason": bot.paper.halted_reason}
+def _cookie_secure(request: Request) -> bool:
+    proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "").lower()
+    return proto == "https"
 
 
-@app.post("/api/pause")
-async def api_pause():
-    bot.paper.running = False
-    bot.session_running = False
-    bot.event("ctrl", "Session PAUSED (open SIM positions still managed)")
-    return {"ok": True, "running": False}
+def _session_wallet(request: Request) -> Optional[str]:
+    pubkey = read_session_cookie(request.cookies.get(COOKIE_NAME))
+    if pubkey and valid_pubkey(pubkey):
+        return pubkey
+    return None
+
+
+def _unauthorized() -> JSONResponse:
+    return JSONResponse({"ok": False, "error": "sign in with Phantom required"}, status_code=401)
+
+
+def _too_many() -> JSONResponse:
+    return JSONResponse({"ok": False, "error": "rate limit exceeded"}, status_code=429)
+
+
+def _require_wallet(request: Request) -> Optional[str]:
+    return _session_wallet(request)
+
+
+def _check_rate(request: Request, bucket: str, ip_limit: int, sess_limit: int, window: float = 60.0) -> Optional[JSONResponse]:
+    ip = _client_ip(request)
+    if not limiter.allow(f"ip:{bucket}:{ip}", ip_limit, window):
+        return _too_many()
+    wallet = _session_wallet(request)
+    if wallet and not limiter.allow(f"sess:{bucket}:{wallet}", sess_limit, window):
+        return _too_many()
+    return None
+
+
+def _csrf_ok(request: Request) -> bool:
+    site = (request.headers.get("sec-fetch-site") or "").lower()
+    if site in ("same-origin", "none", ""):
+        return True
+    return False
 
 
 async def _json_body(request: Request) -> Dict[str, Any]:
@@ -966,65 +1076,194 @@ async def _json_body(request: Request) -> Dict[str, Any]:
         return {}
 
 
+# ------------------------------------------------------------------ state & controls
+@app.get("/api/state")
+async def api_state(request: Request):
+    wallet = _session_wallet(request)
+    async with bot.lock:
+        if wallet:
+            bot.wallet(wallet)
+        return JSONResponse(bot.state(wallet))
+
+
+@app.get("/api/health")
+async def api_health():
+    return {"ok": True, "app": "ApexPump", "version": APP_VERSION, "feed_source": bot.feed_source}
+
+
+@app.get("/api/auth/me")
+async def api_auth_me(request: Request):
+    wallet = _session_wallet(request)
+    if not wallet:
+        return {"ok": True, "authenticated": False}
+    return {"ok": True, "authenticated": True, "publicKey": wallet}
+
+
+@app.post("/api/auth/nonce")
+async def api_auth_nonce(request: Request):
+    limited = _check_rate(request, "auth", 8, 8)
+    if limited:
+        return limited
+    if not _csrf_ok(request):
+        return JSONResponse({"ok": False, "error": "cross-site request blocked"}, status_code=403)
+    body = await _json_body(request)
+    pubkey = body.get("publicKey")
+    if not valid_pubkey(pubkey):
+        return JSONResponse({"ok": False, "error": "invalid Phantom public key"}, status_code=400)
+    nonce, message, issued = nonces.issue(pubkey)
+    return {"ok": True, "nonce": nonce, "message": message, "issuedAt": issued}
+
+
+@app.post("/api/auth/verify")
+async def api_auth_verify(request: Request):
+    limited = _check_rate(request, "auth", 8, 8)
+    if limited:
+        return limited
+    if not _csrf_ok(request):
+        return JSONResponse({"ok": False, "error": "cross-site request blocked"}, status_code=403)
+    body = await _json_body(request)
+    for forbidden in ("privateKey", "secretKey", "seed", "seedPhrase", "mnemonic", "private_key"):
+        if forbidden in body:
+            return JSONResponse({"ok": False, "error": "This app never accepts private keys or seed phrases."},
+                                status_code=400)
+    pubkey = body.get("publicKey")
+    nonce = str(body.get("nonce") or "")
+    signature = decode_signature(str(body.get("signature") or ""))
+    if not valid_pubkey(pubkey) or not nonce or signature is None:
+        return JSONResponse({"ok": False, "error": "invalid sign-in payload"}, status_code=400)
+    message = nonces.consume(pubkey, nonce)
+    if not message or not verify_ed25519(pubkey, message.encode("utf-8"), signature):
+        return JSONResponse({"ok": False, "error": "wallet signature rejected"}, status_code=401)
+    async with bot.lock:
+        bot.wallet(pubkey)
+    resp = JSONResponse({"ok": True, "authenticated": True, "publicKey": pubkey})
+    resp.set_cookie(
+        COOKIE_NAME, mint_session_cookie(pubkey), httponly=True, secure=_cookie_secure(request),
+        samesite="lax", max_age=7 * 24 * 3600, path="/",
+    )
+    return resp
+
+
+@app.post("/api/auth/logout")
+async def api_auth_logout(request: Request):
+    resp = JSONResponse({"ok": True, "authenticated": False})
+    resp.delete_cookie(COOKIE_NAME, path="/")
+    return resp
+
+
+@app.post("/api/start")
+async def api_start(request: Request):
+    wallet = _require_wallet(request)
+    if not wallet:
+        return _unauthorized()
+    limited = _check_rate(request, "ctrl", 30, 20)
+    if limited:
+        return limited
+    sess = bot.wallet(wallet)
+    sess.paper.running = True
+    sess.session_running = True
+    sess.event("ctrl", "Session STARTED")
+    return {"ok": True, "running": True, "halted_reason": sess.paper.halted_reason}
+
+
+@app.post("/api/pause")
+async def api_pause(request: Request):
+    wallet = _require_wallet(request)
+    if not wallet:
+        return _unauthorized()
+    limited = _check_rate(request, "ctrl", 30, 20)
+    if limited:
+        return limited
+    sess = bot.wallet(wallet)
+    sess.paper.running = False
+    sess.session_running = False
+    sess.event("ctrl", "Session PAUSED (open SIM positions still managed)")
+    return {"ok": True, "running": False}
+
+
 @app.post("/api/reset")
 async def api_reset(request: Request):
+    wallet = _require_wallet(request)
+    if not wallet:
+        return _unauthorized()
+    limited = _check_rate(request, "ctrl", 20, 10)
+    if limited:
+        return limited
     body = await _json_body(request)
     async with bot.lock:
+        sess = bot.wallet(wallet)
         if isinstance(body.get("paper"), dict):
-            bot.paper.s.update(body["paper"])
-        bot.paper.reset()
-        bot.paper.running = True
-        bot.session_running = True
-        bot.session_started = time.time()
-        bot.filters.reset_stats()
-        bot.order.clear()
-        bot.watch.clear()
-        for info in bot.tokens.values():
-            info["row"]["action"] = ""
-            info["row"]["sim_result"] = None
-        bot.phantom_log.clear()
-    bot.event("ctrl", "Session RESET")
-    return {"ok": True, "summary": bot.summary()}
+            sess.paper.s.update(body["paper"])
+        sess.paper.reset()
+        sess.paper.running = True
+        sess.session_running = True
+        sess.session_started = time.time()
+        sess.filters.reset_stats()
+        sess.phantom_log.clear()
+        sess.event("ctrl", "Session RESET")
+        summary = bot.summary(wallet)
+    return {"ok": True, "summary": summary}
 
 
 @app.get("/api/summary")
-async def api_summary():
+async def api_summary(request: Request):
+    wallet = _require_wallet(request)
+    if not wallet:
+        return _unauthorized()
     async with bot.lock:
-        return {"ok": True, **bot.summary()}
+        return {"ok": True, **bot.summary(wallet)}
 
 
 @app.post("/api/stop")
-async def api_stop():
+async def api_stop(request: Request):
+    wallet = _require_wallet(request)
+    if not wallet:
+        return _unauthorized()
+    limited = _check_rate(request, "ctrl", 20, 10)
+    if limited:
+        return limited
     async with bot.lock:
-        bot.paper.running = False
-        bot.session_running = False
-        for tr in bot.paper.close_all("Session Stopped"):
-            bot.on_closed(tr)
-        s = bot.summary()
-    bot.event("ctrl", "Session STOPPED")
+        sess = bot.wallet(wallet)
+        sess.paper.running = False
+        sess.session_running = False
+        for tr in sess.paper.close_all("Session Stopped"):
+            bot.on_closed(tr, sess)
+        s = bot.summary(wallet)
+    sess.event("ctrl", "Session STOPPED")
     return {"ok": True, **s}
 
 
 @app.post("/api/close_all")
-async def api_close_all():
+async def api_close_all(request: Request):
+    wallet = _require_wallet(request)
+    if not wallet:
+        return _unauthorized()
+    limited = _check_rate(request, "ctrl", 20, 10)
+    if limited:
+        return limited
     async with bot.lock:
-        closed = bot.paper.close_all("Manual Close")
+        sess = bot.wallet(wallet)
+        closed = sess.paper.close_all("Manual Close")
         for tr in closed:
-            bot.on_closed(tr)
+            bot.on_closed(tr, sess)
     return {"ok": True, "closed": len(closed)}
 
 
 @app.get("/api/token/{mint}")
-async def api_token(mint: str):
+async def api_token(mint: str, request: Request):
+    wallet = _session_wallet(request)
     async with bot.lock:
-        v = bot.token_view(mint)
+        v = bot.token_view(mint, wallet)
         if v is None:
             return JSONResponse({"ok": False, "error": "token not found (may have expired)"}, status_code=404)
         return {"ok": True, "token": v}
 
 
 @app.post("/api/active/{mint}")
-async def api_active(mint: str):
+async def api_active(mint: str, request: Request):
+    wallet = _require_wallet(request)
+    if not wallet:
+        return _unauthorized()
     async with bot.lock:
         if mint not in bot.tokens:
             return JSONResponse({"ok": False, "error": "token not found"}, status_code=404)
@@ -1032,24 +1271,30 @@ async def api_active(mint: str):
         info = bot.tokens[mint]
         if bot.feed_source == FEED_LIVE and info.get("bonding_curve_key") and mint not in bot.watch:
             bot.watch[mint] = {"curve": info["bonding_curve_key"], "until": time.time() + 300, "kind": "view"}
-        return {"ok": True, "token": bot.token_view(mint)}
+        return {"ok": True, "token": bot.token_view(mint, wallet)}
 
 
 @app.post("/api/settings")
 async def api_settings(request: Request):
+    wallet = _require_wallet(request)
+    if not wallet:
+        return _unauthorized()
+    limited = _check_rate(request, "ctrl", 20, 10)
+    if limited:
+        return limited
     body = await _json_body(request)
     try:
         async with bot.lock:
+            sess = bot.wallet(wallet)
             f = body.get("filters") if isinstance(body.get("filters"), dict) else body
-            applied_f = bot.filters.s.update(f if isinstance(f, dict) else {})
-            applied_p = bot.paper.s.update(body.get("paper") if isinstance(body.get("paper"), dict) else {})
-            for mint, info in bot.tokens.items():
-                if info["row"]["verdict"] == "WAITING":
-                    bot._reevaluate(mint)
+            applied_f = sess.filters.s.update(f if isinstance(f, dict) else {})
+            applied_p = sess.paper.s.update(body.get("paper") if isinstance(body.get("paper"), dict) else {})
+            sess.event("ctrl", "Settings updated")
+            filters = sess.filters.s.to_dict()
+            paper = sess.paper.s.to_dict()
     except (TypeError, ValueError) as e:
         return JSONResponse({"ok": False, "error": f"invalid value: {e}"}, status_code=400)
-    bot.event("ctrl", "Settings updated")
-    return {"ok": True, "filters": bot.filters.s.to_dict(), "paper": bot.paper.s.to_dict(),
+    return {"ok": True, "filters": filters, "paper": paper,
             "applied": {"filters": applied_f, "paper": applied_p}}
 
 
@@ -1063,8 +1308,14 @@ async def rpc_call(method: str, params: list, timeout: float = 8.0) -> Any:
 
 
 @app.get("/api/phantom/balance/{pubkey}")
-async def api_phantom_balance(pubkey: str):
-    if not valid_pubkey(pubkey):
+async def api_phantom_balance(pubkey: str, request: Request):
+    wallet = _require_wallet(request)
+    if not wallet:
+        return _unauthorized()
+    limited = _check_rate(request, "balance", 20, 15)
+    if limited:
+        return limited
+    if not valid_pubkey(pubkey) or pubkey != wallet:
         return JSONResponse({"ok": False, "error": "invalid Solana public key"}, status_code=400)
     try:
         r = await rpc_call("getBalance", [pubkey, {"commitment": "confirmed"}])
@@ -1078,8 +1329,14 @@ async def api_phantom_balance(pubkey: str):
 
 
 @app.get("/api/phantom/token-balance/{pubkey}/{mint}")
-async def api_phantom_token_balance(pubkey: str, mint: str):
-    if not valid_pubkey(pubkey) or not valid_pubkey(mint):
+async def api_phantom_token_balance(pubkey: str, mint: str, request: Request):
+    wallet = _require_wallet(request)
+    if not wallet:
+        return _unauthorized()
+    limited = _check_rate(request, "balance", 20, 15)
+    if limited:
+        return limited
+    if not valid_pubkey(pubkey) or pubkey != wallet or not valid_pubkey(mint):
         return JSONResponse({"ok": False, "error": "invalid public key or mint"}, status_code=400)
     try:
         r = await rpc_call("getTokenAccountsByOwner",
@@ -1148,6 +1405,14 @@ def _build_jupiter(pubkey: str, action: str, mint: str, amount_raw: int, slippag
 @app.post("/api/phantom/build-swap")
 async def api_build_swap(request: Request):
     """Build an UNSIGNED swap transaction for the connected Phantom wallet. Nothing is signed or sent here."""
+    wallet = _require_wallet(request)
+    if not wallet:
+        return _unauthorized()
+    limited = _check_rate(request, "swap", 6, 4)
+    if limited:
+        return limited
+    if not _csrf_ok(request):
+        return JSONResponse({"ok": False, "error": "cross-site request blocked"}, status_code=403)
     body = await _json_body(request)
     for forbidden in ("privateKey", "secretKey", "seed", "seedPhrase", "mnemonic", "private_key"):
         if forbidden in body:
@@ -1156,7 +1421,7 @@ async def api_build_swap(request: Request):
     pubkey = body.get("publicKey")
     mint = body.get("mint")
     action = str(body.get("action", "buy")).lower()
-    if not valid_pubkey(pubkey):
+    if not valid_pubkey(pubkey) or pubkey != wallet:
         return JSONResponse({"ok": False, "error": "invalid Phantom public key"}, status_code=400)
     if not valid_pubkey(mint) or str(mint).startswith("SIM"):
         return JSONResponse({"ok": False, "error": "invalid or simulated token mint - real swaps need a real pump.fun token"},
@@ -1229,28 +1494,44 @@ async def api_build_swap(request: Request):
 
 @app.post("/api/phantom/log")
 async def api_phantom_log(request: Request):
+    wallet = _require_wallet(request)
+    if not wallet:
+        return _unauthorized()
+    limited = _check_rate(request, "log", 20, 15)
+    if limited:
+        return limited
     body = await _json_body(request)
     sig = str(body.get("signature", ""))[:100]
     if not sig:
         return JSONResponse({"ok": False, "error": "missing signature"}, status_code=400)
-    bot.phantom_log.append({"t": time.time(), "signature": sig, "action": str(body.get("action", ""))[:10],
-                            "mint": str(body.get("mint", ""))[:50], "symbol": str(body.get("symbol", ""))[:20]})
-    bot.phantom_log = bot.phantom_log[-100:]
+    sess = bot.wallet(wallet)
+    sess.phantom_log.append({"t": time.time(), "signature": sig, "action": str(body.get("action", ""))[:10],
+                             "mint": str(body.get("mint", ""))[:50], "symbol": str(body.get("symbol", ""))[:20]})
+    sess.phantom_log = sess.phantom_log[-100:]
     return {"ok": True}
 
 
 @app.get("/api/phantom/log")
-async def api_phantom_log_get():
-    return {"ok": True, "log": list(reversed(bot.phantom_log))}
+async def api_phantom_log_get(request: Request):
+    wallet = _require_wallet(request)
+    if not wallet:
+        return _unauthorized()
+    sess = bot.wallet(wallet)
+    return {"ok": True, "log": list(reversed(sess.phantom_log))}
 
 
 @app.websocket("/ws")
 async def ws_endpoint(ws: WebSocket):
     await ws.accept()
     bot.clients.add(ws)
+    wallet = read_session_cookie(ws.cookies.get(COOKIE_NAME))
+    if wallet and not valid_pubkey(wallet):
+        wallet = None
     try:
         async with bot.lock:
-            await ws.send_text(json.dumps({"type": "state", "data": bot.state()}))
+            if wallet:
+                bot.wallet(wallet)
+            await ws.send_text(json.dumps({"type": "state", "data": bot.state(wallet)}))
         while True:
             await ws.receive_text()
     except WebSocketDisconnect:
