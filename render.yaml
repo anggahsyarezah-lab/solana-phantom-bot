@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: apexpump-phantom-pwa
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python server.py
+    envVars:
+      - key: HOST
+        value: 0.0.0.0
+      - key: SOLANA_RPC_URL
+        value: https://api.mainnet-beta.solana.com
+      - key: PYTHON_VERSION
+        value: "3.11.9"

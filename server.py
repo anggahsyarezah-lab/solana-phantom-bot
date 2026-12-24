@@ -1,0 +1,1266 @@
+"""
+ApexPump - Solana Phantom Mobile PWA backend (FastAPI + WebSocket).
+
+Modes
+-----
+* SIM      : paper trading on a virtual $50 balance (default). No wallet involved.
+* PHANTOM  : NON-CUSTODIAL. The server only *builds unsigned* swap transactions
+             (PumpPortal Local Trade API, Jupiter fallback). The transaction is
+             signed and sent ONLY inside the user's Phantom wallet after the user
+             taps Phantom's official Approve popup.
+             This server never asks for, receives, stores or logs a private key
+             or seed phrase, and it never signs or broadcasts anything.
+
+Data sources (same proven pattern as the earlier scanner)
+--------------------------------------------------------
+* LIVE PUMP.FUN STREAM : PumpPortal websocket wss://pumpportal.fun/api/data (subscribeNewToken)
+* Price updates        : public Solana RPC polling of bonding-curve accounts (+ trade stream
+                         if a funded PUMPPORTAL_API_KEY is configured)
+* OFFLINE SIM FEED     : automatic fallback when PumpPortal is unreachable (labelled in the UI)
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import json
+import logging
+import math
+import os
+import random
+import re
+import socket
+import struct
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections import deque
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Set
+
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+
+from filters import CHECK_NAMES, FilterSettings, SevenCheckEngine, TokenInfo, bonding_progress_pct
+from paper_trader import PaperSettings, PaperTrader
+
+try:
+    import websockets
+except ImportError:  # pragma: no cover
+    websockets = None
+
+BASE_DIR = Path(__file__).resolve().parent
+STATIC_DIR = BASE_DIR / "static"
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("apexpump")
+
+LAMPORTS = 1_000_000_000.0
+TOKEN_DECIMALS = 1_000_000.0
+PUMP_TOTAL_SUPPLY = 1_000_000_000.0
+SOL_MINT = "So11111111111111111111111111111111111111112"
+APP_VERSION = "1.0.0"
+
+
+def load_env(path: Path) -> None:
+    if not path.exists():
+        return
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+
+
+load_env(BASE_DIR / ".env")
+
+PUMPPORTAL_WS = os.environ.get("PUMPPORTAL_WS_URL", "wss://pumpportal.fun/api/data")
+PUMPPORTAL_API_KEY = os.environ.get("PUMPPORTAL_API_KEY", "").strip()
+PUMPPORTAL_TRADE_LOCAL = os.environ.get("PUMPPORTAL_TRADE_LOCAL_URL", "https://pumpportal.fun/api/trade-local")
+JUPITER_BASES = [u.strip().rstrip("/") for u in os.environ.get(
+    "JUPITER_API_BASES", "https://lite-api.jup.ag/swap/v1,https://quote-api.jup.ag/v6").split(",") if u.strip()]
+GOPLUS_URL = os.environ.get("GOPLUS_URL", "https://api.gopluslabs.io/api/v1/solana/token_security")
+GOPLUS_TIMEOUT = float(os.environ.get("GOPLUS_TIMEOUT_SEC", "3.5") or 3.5)
+SOLANA_RPC_URL = os.environ.get("SOLANA_RPC_URL", "https://api.mainnet-beta.solana.com").strip()
+SOL_PRICE_FALLBACK = float(os.environ.get("SOL_PRICE_USD", "150") or 150)
+FORCE_SIM = os.environ.get("FORCE_SIM_FEED", "false").strip().lower() in ("1", "true", "yes")
+DEFAULT_SLIPPAGE = float(os.environ.get("DEFAULT_SLIPPAGE_PCT", "15") or 15)
+DEFAULT_PRIORITY_FEE = float(os.environ.get("DEFAULT_PRIORITY_FEE_SOL", "0.0001") or 0.0001)
+HOST = os.environ.get("HOST", "0.0.0.0")
+PORT = int(os.environ.get("PORT", "8083"))
+
+FEED_LIVE = "LIVE PUMP.FUN STREAM"
+FEED_SIM = "OFFLINE SIM FEED"
+
+_B58_RE = re.compile(r"^[1-9A-HJ-NP-Za-km-z]{32,44}$")
+
+
+def price_from_reserves(v_sol_lamports: float, v_tokens_raw: float) -> float:
+    """Bonding-curve reserves are raw on-chain units (lamports, token raw 6 decimals)."""
+    if v_tokens_raw <= 0:
+        return 0.0
+    return (v_sol_lamports / LAMPORTS) / (v_tokens_raw / TOKEN_DECIMALS)
+
+
+def valid_pubkey(s: Any) -> bool:
+    return isinstance(s, str) and bool(_B58_RE.match(s))
+
+
+def _http(url: str, payload: Optional[Any] = None, timeout: float = 8.0,
+          headers: Optional[Dict[str, str]] = None, raw: bool = False) -> Any:
+    data = None
+    hdrs = {"User-Agent": "ApexPump-PWA/1.0", "Accept": "*/*"}
+    if isinstance(payload, (dict, list)):
+        data = json.dumps(payload).encode()
+        hdrs["Content-Type"] = "application/json"
+    elif isinstance(payload, (bytes, bytearray)):
+        data = bytes(payload)
+    if headers:
+        hdrs.update(headers)
+    req = urllib.request.Request(url, data=data, headers=hdrs)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        body = r.read()
+        if raw:
+            return r.status, r.headers.get("Content-Type", ""), body
+        return json.loads(body.decode())
+
+
+def _http_json(url: str, payload: Optional[dict] = None, timeout: float = 8.0) -> Any:
+    return _http(url, payload, timeout)
+
+
+# ============================================================ bonding-curve PDA
+# PumpPortal sometimes reports a placeholder bondingCurveKey (e.g. for some mayhem-mode
+# launches) or omits it. Polling that placeholder reads the wrong account and produced
+# bogus "abnormal reserves" rejections, so we always derive the real PDA ourselves:
+# PDA = find_program_address(["bonding-curve", mint], pump program).
+PUMP_PROGRAM_ID = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
+_B58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+_PDA_CACHE: Dict[str, str] = {}
+
+
+def b58decode(s: str) -> bytes:
+    n = 0
+    for ch in s:
+        n = n * 58 + _B58_ALPHABET.index(ch)
+    raw = n.to_bytes((n.bit_length() + 7) // 8, "big") if n else b""
+    pad = len(s) - len(s.lstrip("1"))
+    return bytes(pad) + raw
+
+
+def b58encode(b: bytes) -> str:
+    n = int.from_bytes(b, "big")
+    out = ""
+    while n:
+        n, r = divmod(n, 58)
+        out = _B58_ALPHABET[r] + out
+    pad = len(b) - len(b.lstrip(bytes(1)))
+    return "1" * pad + out
+
+
+_ED_P = 2 ** 255 - 19
+_ED_D = (-121665 * pow(121666, _ED_P - 2, _ED_P)) % _ED_P
+
+
+def _is_on_curve(b: bytes) -> bool:
+    """True if the 32 bytes decode to a valid ed25519 point (PDAs must be OFF curve)."""
+    if len(b) != 32:
+        return False
+    y = int.from_bytes(b, "little") & ((1 << 255) - 1)
+    if y >= _ED_P:
+        return False
+    y2 = y * y % _ED_P
+    u = (y2 - 1) % _ED_P
+    v = (_ED_D * y2 + 1) % _ED_P
+    x2 = u * pow(v, _ED_P - 2, _ED_P) % _ED_P
+    if x2 == 0:
+        return True
+    return pow(x2, (_ED_P - 1) // 2, _ED_P) == 1
+
+
+def bonding_curve_pda(mint: str) -> str:
+    if mint in _PDA_CACHE:
+        return _PDA_CACHE[mint]
+    try:
+        m = b58decode(mint)
+        prog = b58decode(PUMP_PROGRAM_ID)
+        if len(m) != 32:
+            return ""
+        for bump in range(255, -1, -1):
+            h = hashlib.sha256(b"bonding-curve" + m + bytes([bump]) + prog + b"ProgramDerivedAddress").digest()
+            if not _is_on_curve(h):
+                pda = b58encode(h)
+                if len(_PDA_CACHE) > 5000:
+                    _PDA_CACHE.clear()
+                _PDA_CACHE[mint] = pda
+                return pda
+    except Exception:
+        pass
+    return ""
+
+
+def lan_ip() -> str:
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except Exception:
+        try:
+            return socket.gethostbyname(socket.gethostname())
+        except Exception:
+            return "127.0.0.1"
+
+
+# ============================================================ GoPlus
+def goplus_lookup(mint: str) -> Dict[str, Any]:
+    """Returns {status: ok|not_indexed|error, risky: bool, flags: [...]}"""
+    try:
+        d = _http(f"{GOPLUS_URL}?contract_addresses={urllib.parse.quote(mint)}", timeout=GOPLUS_TIMEOUT)
+    except Exception as e:
+        return {"status": "error", "risky": False, "flags": [], "error": type(e).__name__}
+    res = (d or {}).get("result") or {}
+    info = res.get(mint) or (next(iter(res.values())) if res else None)
+    if not isinstance(info, dict) or not info:
+        return {"status": "not_indexed", "risky": False, "flags": []}
+    flags: List[str] = []
+
+    def st(key: str) -> str:
+        v = info.get(key)
+        return str(v.get("status", "0")) if isinstance(v, dict) else "0"
+
+    if st("mintable") == "1":
+        flags.append("mint authority active")
+    if st("freezable") == "1":
+        flags.append("freeze authority active")
+    if st("balance_mutable_authority") == "1":
+        flags.append("balance mutable")
+    if st("closable") == "1":
+        flags.append("closable")
+    if str(info.get("non_transferable", "0")) == "1":
+        flags.append("non-transferable")
+    if info.get("transfer_hook"):
+        flags.append("transfer hook")
+    tf = info.get("transfer_fee")
+    if isinstance(tf, dict) and tf:
+        try:
+            fee = float(tf.get("fee_rate") or tf.get("transfer_fee_percent") or 0)
+        except (TypeError, ValueError):
+            fee = 0.0
+        if fee > 0:
+            flags.append("transfer fee")
+    if str(info.get("default_account_state", "1")) == "2":
+        flags.append("default frozen accounts")
+    return {"status": "ok", "risky": bool(flags), "flags": flags}
+
+
+# ============================================================ Bot
+class Bot:
+    def __init__(self) -> None:
+        self.filters = SevenCheckEngine(FilterSettings())
+        self.paper = PaperTrader(PaperSettings())
+        self.feed_source = FEED_SIM
+        self.feed_detail = "starting"
+        self.trade_stream = "off"
+        self.sol_usd = SOL_PRICE_FALLBACK
+        self.sol_usd_source = "fallback"
+        self.tokens: Dict[str, Dict[str, Any]] = {}
+        self.order: deque = deque(maxlen=400)
+        self.watch: Dict[str, Dict[str, Any]] = {}
+        self.events: deque = deque(maxlen=80)
+        self.clients: Set[WebSocket] = set()
+        self.live_connected = False
+        self.started = time.time()
+        self.session_started = time.time()
+        self.session_running = True
+        self.tasks: List[asyncio.Task] = []
+        self.lock = asyncio.Lock()
+        self.goplus_queue: "asyncio.Queue[str]" = asyncio.Queue(maxsize=500)
+        self.phantom_log: List[Dict[str, Any]] = []
+        self.active_mint: Optional[str] = None
+
+    def event(self, kind: str, text: str) -> None:
+        self.events.appendleft({"t": time.time(), "kind": kind, "text": text})
+
+    def _push_hist(self, info: Dict[str, Any], now: float) -> None:
+        h = info["hist"]
+        mcap = info["mcap_sol"] * self.sol_usd
+        if h and now - h[-1][0] < 0.5 and abs(h[-1][1] - mcap) < 1e-9:
+            return
+        h.append([round(now, 2), round(mcap, 2)])
+        if len(h) > 240:
+            del h[: len(h) - 240]
+
+    def _reevaluate(self, mint: str, final_timeout: bool = False) -> None:
+        info = self.tokens.get(mint)
+        if not info:
+            return
+        row = info["row"]
+        prev = row["verdict"]
+        v = self.filters.evaluate(info["ti"], info["ctx"], bonding_pct=info.get("bonding_pct"),
+                                  goplus=info.get("goplus"), abnormal=info.get("abnormal", False))
+        if final_timeout and v["verdict"] == "WAITING":
+            v = dict(v)
+            v["verdict"] = "REJECTED"
+            v["reason"] = "low bonding (no traction)"
+            v["reasons"] = ["low bonding"]
+            v["tag"] = "SKIP"
+        row.update({
+            "verdict": v["verdict"], "reason": v["reason"], "reasons": v["reasons"], "tag": v["tag"],
+            "score": v["score"], "checks": v["checks"], "passed_checks": v["passed_checks"],
+            "checks_label": v["checks_label"], "bonding_pct": v["bonding_pct"],
+            "goplus_state": v["goplus_state"],
+        })
+        self.filters.count_final(mint, v)
+        if v["verdict"] == "PASSED" and prev != "PASSED":
+            row["passed_at"] = time.time()
+            self.active_mint = mint
+            self._try_sim_buy(mint)
+        elif v["verdict"] == "PASSED" and not row.get("action") and self.session_running:
+            self._try_sim_buy(mint)
+
+    def _try_sim_buy(self, mint: str) -> None:
+        info = self.tokens.get(mint)
+        if not info or not self.session_running:
+            return
+        row = info["row"]
+        if row.get("action") == "BOUGHT" or mint in self.paper.traded_mints:
+            return
+        block = self.paper.can_open(mint)
+        if block is None:
+            pos = self.paper.open_position(row, info["price_sol"], self.sol_usd, row["feed"])
+            if pos:
+                row["action"] = "BOUGHT"
+                row["sim_entry_usd"] = pos["size_usd"]
+                self.event("buy", f"SIM BUY ${row['symbol']} | score {row['score']} | ${pos['size_usd']:.2f}")
+                if row["feed"] == FEED_LIVE and info.get("bonding_curve_key"):
+                    self.watch[mint] = {"curve": info["bonding_curve_key"], "until": time.time() + 3600, "kind": "pos"}
+            else:
+                row["action"] = "SKIP (balance)"
+        else:
+            row["action"] = f"SKIP ({block})"
+
+    def handle_new_token(self, t: TokenInfo, feed: str) -> Dict[str, Any]:
+        now = time.time()
+        ctx = self.filters.register(t, now)
+        mcap_sol = t.market_cap_sol or (t.v_sol / t.v_tokens * PUMP_TOTAL_SUPPLY if t.v_tokens else 0.0)
+        price_sol = (mcap_sol / PUMP_TOTAL_SUPPLY) if mcap_sol else ((t.v_sol / t.v_tokens) if t.v_tokens else 0.0)
+        row: Dict[str, Any] = {
+            "t": now, "mint": t.mint, "name": t.name, "symbol": t.symbol, "creator": t.creator,
+            "market_cap_sol": round(mcap_sol, 3), "market_cap_usd": round(mcap_sol * self.sol_usd, 0),
+            "dev_buy_pct": round(t.dev_buy_pct, 2), "dev_buy_sol": round(t.dev_buy_sol, 4),
+            "v_sol": round(t.v_sol, 3), "feed": feed, "mayhem": t.mayhem, "action": "",
+            "verdict": "PENDING", "sim_result": None,
+        }
+        info = {"price_sol": price_sol, "mcap_sol": mcap_sol, "row": row, "ti": t, "ctx": ctx,
+                "bonding_curve_key": t.bonding_curve_key, "anomaly": 0, "created": now,
+                "bonding_pct": t.bonding_pct, "hist": [], "goplus": {"status": "pending"},
+                "abnormal": t.v_sol > 500.0, "complete": False}
+        self.tokens[t.mint] = info
+        self._push_hist(info, now)
+        self.order.appendleft(t.mint)
+        if len(self.tokens) > 1500:
+            for k in list(self.tokens.keys())[:500]:
+                if k not in self.paper.positions and k != self.active_mint:
+                    self.tokens.pop(k, None)
+        if self.filters.s.goplus_enabled and feed == FEED_LIVE:
+            try:
+                self.goplus_queue.put_nowait(t.mint)
+            except asyncio.QueueFull:
+                info["goplus"] = {"status": "error"}
+        elif feed == FEED_LIVE:
+            info["goplus"] = {"status": "not_indexed"}
+        else:
+            info["goplus"] = self._sim_goplus()
+        if feed == FEED_LIVE and t.bonding_curve_key:
+            self.watch[t.mint] = {"curve": t.bonding_curve_key, "until": now + 900, "kind": "scan"}
+        self._reevaluate(t.mint)
+        if self.active_mint is None:
+            self.active_mint = t.mint
+        return row
+
+    def _sim_goplus(self) -> Dict[str, Any]:
+        if random.random() < 0.04:
+            return {"status": "ok", "risky": True, "flags": ["freeze authority active"]}
+        return {"status": "ok", "risky": False, "flags": []}
+
+    def handle_price(self, mint: str, price_sol: float, complete: bool = False,
+                     bonding_pct: Optional[float] = None) -> None:
+        info = self.tokens.get(mint)
+        if info is None or price_sol <= 0:
+            return
+        if info.get("price_sol", 0) > 0:
+            ratio = price_sol / info["price_sol"]
+            if ratio > 50.0 or (ratio < 0.02 and price_sol * PUMP_TOTAL_SUPPLY < 0.05):
+                info["anomaly"] = info.get("anomaly", 0) + 1
+                info["abnormal"] = True
+                if mint in self.paper.positions:
+                    tr = self.paper.close_position(mint, "Price Anomaly")
+                    if tr:
+                        self.on_closed(tr)
+                self.watch.pop(mint, None)
+                self._reevaluate(mint)
+                return
+        info["price_sol"] = price_sol
+        info["mcap_sol"] = price_sol * PUMP_TOTAL_SUPPLY
+        if bonding_pct is None:
+            try:
+                vt = math.sqrt(30.0 * 1_073_000_000.0 / price_sol)
+                bonding_pct = bonding_progress_pct(vt)
+            except (ValueError, ZeroDivisionError):
+                bonding_pct = info.get("bonding_pct", 0.0)
+        if complete:
+            bonding_pct = 100.0
+        info["bonding_pct"] = bonding_pct
+        info["complete"] = complete or info.get("complete", False)
+        self._push_hist(info, time.time())
+        row = info["row"]
+        if row["verdict"] in ("WAITING", "PASSED") or mint in self.paper.positions:
+            self._reevaluate(mint)
+        trade = self.paper.on_price(mint, price_sol, complete=complete)
+        if trade:
+            self.on_closed(trade)
+
+    def on_closed(self, trade: Dict[str, Any]) -> None:
+        info = self.tokens.get(trade["mint"])
+        if info:
+            info["row"]["sim_result"] = {
+                "pnl_usd": trade["pnl_usd"], "pnl_pct": trade["pnl_pct"], "reason": trade["reason"],
+                "closed_at": trade["closed_at"],
+            }
+            info["row"]["action"] = "CLOSED"
+        w = self.watch.get(trade["mint"])
+        if w and w.get("kind") == "pos":
+            w["kind"] = "scan"
+            w["until"] = min(w["until"], time.time() + 300)
+        self.event("win" if trade["pnl_usd"] >= 0 else "loss",
+                   f"SIM SELL ${trade['symbol']} | {trade['reason']} | {trade['pnl_usd']:+.2f} USD ({trade['pnl_pct']:+.1f}%)")
+
+    def expire_waiting(self) -> None:
+        now = time.time()
+        timeout = self.filters.s.traction_timeout_sec
+        for mint, info in list(self.tokens.items()):
+            if info["row"]["verdict"] == "WAITING" and now - info["created"] > timeout:
+                self._reevaluate(mint, final_timeout=True)
+        for mint, info in list(self.tokens.items()):
+            gp = info.get("goplus") or {}
+            if gp.get("status") == "pending" and now - info["created"] > 20:
+                info["goplus"] = {"status": "error"}
+                self._reevaluate(mint)
+
+    def token_view(self, mint: str) -> Optional[Dict[str, Any]]:
+        info = self.tokens.get(mint)
+        if not info:
+            return None
+        row = dict(info["row"])
+        row["market_cap_sol"] = round(info["mcap_sol"], 3)
+        row["market_cap_usd"] = round(info["mcap_sol"] * self.sol_usd, 0)
+        row["bonding_pct"] = round(info.get("bonding_pct", 0.0), 2)
+        row["age_sec"] = round(time.time() - info["created"], 0)
+        row["history"] = info["hist"][-160:]
+        row["complete"] = bool(info.get("complete", False))
+        pos = self.paper.positions.get(mint)
+        row["sim_open"] = bool(pos)
+        if pos:
+            exit_price = pos["last_price"] * (1.0 - self.paper._cost())
+            size = pos["size_usd"]
+            val = pos["qty"] * exit_price * pos.get("sol_usd_now", pos["sol_usd_entry"])
+            row["sim_pnl_pct"] = round((exit_price / pos["entry_price"] - 1.0) * 100.0, 2)
+            row["sim_pnl_usd"] = round(val - size, 4)
+            row["sim_size_usd"] = size
+        return row
+
+    def state(self) -> Dict[str, Any]:
+        p = self.paper.snapshot()
+        feed = []
+        now = time.time()
+        for mint in list(self.order)[:70]:
+            info = self.tokens.get(mint)
+            if not info:
+                continue
+            r = dict(info["row"])
+            r["market_cap_usd"] = round(info["mcap_sol"] * self.sol_usd, 0)
+            r["bonding_pct"] = round(info.get("bonding_pct", 0.0), 2)
+            r["age_sec"] = round(now - info["created"], 0)
+            feed.append(r)
+        if (self.active_mint is None or self.active_mint not in self.tokens) and feed:
+            self.active_mint = feed[0]["mint"]
+        active = self.token_view(self.active_mint) if self.active_mint else None
+        stats = self.filters.stats()
+        waiting = sum(1 for i in self.tokens.values() if i["row"]["verdict"] == "WAITING")
+        return {
+            "server_time": now,
+            "app": "ApexPump",
+            "version": APP_VERSION,
+            "feed_source": self.feed_source,
+            "feed_detail": self.feed_detail,
+            "trade_stream": self.trade_stream,
+            "sol_usd": round(self.sol_usd, 4),
+            "sol_usd_source": self.sol_usd_source,
+            "session": {
+                "running": self.session_running and self.paper.running,
+                "started_at": self.session_started,
+                "elapsed_sec": round(now - self.session_started, 0),
+            },
+            "paper": p,
+            "filters": self.filters.s.to_dict(),
+            "check_names": CHECK_NAMES,
+            "stats": {**stats, "waiting": waiting, "trades": p["closed_count"] + p["active_positions"]},
+            "feed": feed,
+            "active": active,
+            "events": list(self.events)[:30],
+            "custody": "non-custodial: transactions are signed only inside Phantom",
+        }
+
+    def summary(self) -> Dict[str, Any]:
+        p = self.paper.snapshot()
+        stats = self.filters.stats()
+        start = p["starting_balance_usd"]
+        final = p["equity_usd"]
+        return {
+            "start_balance_usd": start,
+            "final_balance_usd": final,
+            "multiplier": round(final / start, 3) if start else 0.0,
+            "pnl_usd": round(final - start, 4),
+            "pnl_pct": p["total_pnl_pct"],
+            "win_rate": p["win_rate"],
+            "max_drawdown_pct": p["max_drawdown_pct"],
+            "halted_reason": p["halted_reason"],
+            "analyzed": stats["analyzed"],
+            "passed": stats["passed"],
+            "rejected": stats["rejected"],
+            "rugs_blocked": stats["rugs_blocked"],
+            "trades": p["closed_count"] + p["active_positions"],
+            "closed_trades": list(reversed(self.paper.closed[-100:])),
+            "open_positions": p["positions"],
+            "session_elapsed_sec": round(time.time() - self.session_started, 0),
+            "reasons": stats["reasons"],
+            "feed_source": self.feed_source,
+            "phantom_log": list(reversed(self.phantom_log)),
+        }
+
+    async def broadcast(self) -> None:
+        if not self.clients:
+            return
+        msg = json.dumps({"type": "state", "data": self.state()})
+        for ws in list(self.clients):
+            try:
+                await ws.send_text(msg)
+            except Exception:
+                self.clients.discard(ws)
+
+
+bot = Bot()
+
+
+# ============================================================ SOL price
+async def sol_price_loop() -> None:
+    while True:
+        ok = False
+        for url, parse in (
+            ("https://api.coingecko.com/api/v3/simple/price?ids=solana&vs_currencies=usd",
+             lambda d: float(d["solana"]["usd"])),
+            ("https://api.binance.com/api/v3/ticker/price?symbol=SOLUSDT", lambda d: float(d["price"])),
+            ("https://api.coinbase.com/v2/prices/SOL-USD/spot", lambda d: float(d["data"]["amount"])),
+        ):
+            try:
+                d = await asyncio.to_thread(_http_json, url, None, 6.0)
+                px = parse(d)
+                if px > 0:
+                    bot.sol_usd = px
+                    bot.sol_usd_source = url.split("/")[2]
+                    ok = True
+                    break
+            except Exception:
+                continue
+        await asyncio.sleep(120 if ok else 30)
+
+
+# ============================================================ GoPlus worker
+async def goplus_worker() -> None:
+    sem = asyncio.Semaphore(4)
+
+    async def run_one(mint: str) -> None:
+        res: Dict[str, Any] = {"status": "error"}
+        async with sem:
+            for attempt in range(3):
+                res = await asyncio.to_thread(goplus_lookup, mint)
+                if res.get("status") == "ok":
+                    break
+                await asyncio.sleep(6.0)
+        async with bot.lock:
+            info = bot.tokens.get(mint)
+            if info is not None:
+                info["goplus"] = res
+                bot._reevaluate(mint)
+
+    while True:
+        mint = await bot.goplus_queue.get()
+        asyncio.create_task(run_one(mint))
+
+
+# ============================================================ live feed
+def parse_new_token(d: Dict[str, Any]) -> Optional[TokenInfo]:
+    if d.get("txType") != "create" or not d.get("mint"):
+        return None
+    try:
+        return TokenInfo(
+            mint=str(d["mint"]),
+            name=str(d.get("name") or ""),
+            symbol=str(d.get("symbol") or ""),
+            creator=str(d.get("traderPublicKey") or ""),
+            dev_buy_tokens=float(d.get("initialBuy") or 0.0),
+            dev_buy_sol=float(d.get("solAmount") or 0.0),
+            v_sol=float(d.get("vSolInBondingCurve") or 30.0),
+            v_tokens=float(d.get("vTokensInBondingCurve") or 1_073_000_000.0),
+            market_cap_sol=float(d.get("marketCapSol") or 0.0),
+            mayhem=bool(d.get("is_mayhem_mode", False)),
+            bonding_curve_key=(bonding_curve_pda(str(d["mint"])) or str(d.get("bondingCurveKey") or "")),
+            pool=str(d.get("pool") or "pump"),
+            ts=time.time(),
+        )
+    except (TypeError, ValueError):
+        return None
+
+
+async def live_feed_loop() -> None:
+    backoff = 20.0
+    while True:
+        if FORCE_SIM or websockets is None:
+            await run_sim_feed(forever=True)
+            continue
+        url = PUMPPORTAL_WS + (f"?api-key={PUMPPORTAL_API_KEY}" if PUMPPORTAL_API_KEY else "")
+        try:
+            async with websockets.connect(url, open_timeout=8, ping_interval=20, ping_timeout=20,
+                                          close_timeout=3, max_size=2 ** 22) as ws:
+                await ws.send(json.dumps({"method": "subscribeNewToken"}))
+                first = await asyncio.wait_for(ws.recv(), timeout=10)
+                bot.live_connected = True
+                bot.feed_source = FEED_LIVE
+                bot.feed_detail = "PumpPortal websocket connected (real pump.fun launches)"
+                backoff = 20.0
+                trade_denied = not PUMPPORTAL_API_KEY
+                bot.trade_stream = ("RPC polling of bonding curves" if trade_denied
+                                    else "PumpPortal token trades + RPC polling")
+                bot.event("feed", "Connected to LIVE PUMP.FUN STREAM (PumpPortal)")
+                log.info("PumpPortal connected: %s", str(first)[:120])
+                subscribed: Set[str] = set()
+                last_sub = 0.0
+                while True:
+                    if not trade_denied and time.time() - last_sub > 5:
+                        keys = [m for m in bot.watch if m not in subscribed][:50]
+                        if keys:
+                            await ws.send(json.dumps({"method": "subscribeTokenTrade", "keys": keys}))
+                            subscribed.update(keys)
+                        last_sub = time.time()
+                    try:
+                        raw = await asyncio.wait_for(ws.recv(), timeout=45)
+                    except asyncio.TimeoutError:
+                        raise ConnectionError("PumpPortal stream timeout (no messages for 45s)")
+                    try:
+                        d = json.loads(raw)
+                    except Exception:
+                        continue
+                    if not isinstance(d, dict):
+                        continue
+                    if "message" in d:
+                        msg = str(d["message"])
+                        if "subscribeTokenTrade" in msg and "API key" in msg:
+                            trade_denied = True
+                            bot.trade_stream = "RPC polling of bonding curves"
+                        continue
+                    tok = parse_new_token(d)
+                    if tok:
+                        async with bot.lock:
+                            bot.handle_new_token(tok, FEED_LIVE)
+                        continue
+                    if d.get("txType") in ("buy", "sell") and d.get("mint"):
+                        try:
+                            mc = float(d.get("marketCapSol") or 0)
+                            vs = float(d.get("vSolInBondingCurve") or 0)
+                            vt = float(d.get("vTokensInBondingCurve") or 0)
+                            px = mc / PUMP_TOTAL_SUPPLY if mc > 0 else (vs / vt if vt > 0 else 0)
+                            bp = bonding_progress_pct(vt) if vt > 0 else None
+                            if px > 0:
+                                async with bot.lock:
+                                    bot.handle_price(d["mint"], px, bonding_pct=bp)
+                        except (TypeError, ValueError):
+                            pass
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            bot.live_connected = False
+            log.warning("PumpPortal unavailable: %s: %s", type(e).__name__, e)
+            bot.event("feed", f"PumpPortal unavailable ({type(e).__name__}) -> OFFLINE SIM FEED")
+            await run_sim_feed(duration=backoff)
+            backoff = min(backoff * 2, 120.0)
+
+
+# ============================================================ RPC price polling
+def decode_curve(data_b64: str) -> Optional[Dict[str, Any]]:
+    try:
+        b = base64.b64decode(data_b64)
+        if len(b) < 49:
+            return None
+        vt, vs, rt, rs, supply = struct.unpack_from("<QQQQQ", b, 8)
+        return {"v_tokens": vt, "v_sol": vs, "real_tokens": rt, "real_sol": rs,
+                "supply": supply, "complete": bool(b[48])}
+    except Exception:
+        return None
+
+
+async def rpc_poll_loop() -> None:
+    while True:
+        await asyncio.sleep(3.0)
+        if bot.feed_source != FEED_LIVE:
+            continue
+        now = time.time()
+        async with bot.lock:
+            for m in list(bot.watch.keys()):
+                if m not in bot.paper.positions and now > bot.watch[m]["until"]:
+                    bot.watch.pop(m, None)
+            for m in bot.paper.positions:
+                if m not in bot.watch:
+                    curve = bot.tokens.get(m, {}).get("bonding_curve_key")
+                    if curve:
+                        bot.watch[m] = {"curve": curve, "until": now + 3600, "kind": "pos"}
+            if bot.active_mint and bot.active_mint in bot.tokens and bot.active_mint not in bot.watch:
+                curve = bot.tokens[bot.active_mint].get("bonding_curve_key")
+                if curve:
+                    bot.watch[bot.active_mint] = {"curve": curve, "until": now + 120, "kind": "view"}
+            items = [(m, w["curve"]) for m, w in bot.watch.items() if w.get("curve")]
+            items.sort(key=lambda mc: (mc[0] not in bot.paper.positions, mc[0] != bot.active_mint))
+            items = items[:100]
+        if not items:
+            continue
+        try:
+            res = await asyncio.to_thread(
+                _http_json, SOLANA_RPC_URL,
+                {"jsonrpc": "2.0", "id": 1, "method": "getMultipleAccounts",
+                 "params": [[c for _, c in items], {"encoding": "base64", "commitment": "confirmed"}]}, 8.0)
+            values = res["result"]["value"]
+        except Exception as e:
+            log.debug("RPC poll failed: %s", e)
+            continue
+        async with bot.lock:
+            for (mint, _), acc in zip(items, values):
+                if not acc or not isinstance(acc.get("data"), list):
+                    continue
+                c = decode_curve(acc["data"][0])
+                if not c or c["v_tokens"] <= 0:
+                    continue
+                if c["v_sol"] / LAMPORTS > 500.0:
+                    info = bot.tokens.get(mint)
+                    if info:
+                        info["abnormal"] = True
+                    if mint in bot.paper.positions:
+                        tr = bot.paper.close_position(mint, "Price Anomaly")
+                        if tr:
+                            bot.on_closed(tr)
+                    bot.watch.pop(mint, None)
+                    continue
+                px = price_from_reserves(c["v_sol"], c["v_tokens"])  # raw units -> SOL per token
+                bot.handle_price(mint, px, complete=c["complete"],
+                                 bonding_pct=bonding_progress_pct(None, c["real_tokens"]))
+
+
+# ============================================================ simulation feed
+SIM_NAMES = [
+    ("Turbo Cat", "TCAT"), ("Moon Frog", "MFROG"), ("Sol Doge", "SDOGE"), ("Banana King", "BNK"),
+    ("Pixel Wizard", "PWIZ"), ("Laser Shark", "LSHRK"), ("Cozy Panda", "PANDA"), ("Neon Ape", "NAPE"),
+    ("Rocket Hamster", "HAMR"), ("Galaxy Duck", "GDUCK"), ("Sigma Penguin", "SIGP"), ("Chill Capybara", "CAPY"),
+    ("Based Owl", "BOWL"), ("Hyper Sloth", "SLOTH"), ("Waffle Bot", "WBOT"), ("Cosmic Goat", "CGOAT"),
+    ("Meme Lord", "MLORD"), ("Sneaky Fox", "SFOX"), ("Jelly Bean", "JB"), ("Astro Crab", "ACRAB"),
+]
+SIM_SPAM = [("FREE AIRDROP CLAIM", "AIRDROP"), ("TEST", "TEST"), ("PUMP 1000X", "PUMP1000X")]
+_B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+
+class SimToken:
+    def __init__(self) -> None:
+        r = random.random()
+        if r < 0.06:
+            name, sym = random.choice(SIM_SPAM)
+        else:
+            name, sym = random.choice(SIM_NAMES)
+            if random.random() < 0.6:
+                sym = f"{sym}{random.randint(1, 999)}"
+        self.mint = "SIM" + "".join(random.choice(_B58) for _ in range(40))
+        self.name, self.symbol = name, sym
+        self.creator = "SIMDEVSERIAL" if random.random() < 0.10 else "SIMDEV" + str(random.randint(1, 60))
+        dr = random.random()
+        if dr < 0.55:
+            dev_pct = random.uniform(0, 1.5)
+        elif dr < 0.85:
+            dev_pct = random.uniform(1.5, 7.5)
+        else:
+            dev_pct = random.uniform(8.5, 30)
+        self.dev_tokens = dev_pct / 100.0 * PUMP_TOTAL_SUPPLY
+        k = 30.0 * 1_073_000_000.0
+        self.v_tokens = 1_073_000_000.0 - self.dev_tokens
+        self.v_sol = k / self.v_tokens
+        if random.random() < 0.05:
+            self.v_sol = random.uniform(0.2, 0.9)
+        self.mayhem = random.random() < 0.08
+        self.price = self.v_sol / self.v_tokens
+        pr = random.random()
+        self.drift = 0.012 if pr < 0.30 else (-0.010 if pr < 0.75 else 0.0)
+        self.vol = random.uniform(0.03, 0.09)
+        self.rug_at = time.time() + random.uniform(20, 240) if random.random() < 0.18 else None
+
+    def info(self) -> TokenInfo:
+        return TokenInfo(
+            mint=self.mint, name=self.name, symbol=self.symbol, creator=self.creator,
+            dev_buy_tokens=self.dev_tokens, dev_buy_sol=max(0.0, self.v_sol - 30.0),
+            v_sol=self.v_sol, v_tokens=self.v_tokens,
+            market_cap_sol=self.price * PUMP_TOTAL_SUPPLY,
+            mayhem=self.mayhem, bonding_curve_key="", pool="sim", ts=time.time())
+
+    def step(self) -> None:
+        if self.rug_at and time.time() >= self.rug_at:
+            self.price *= random.uniform(0.05, 0.3)
+            self.rug_at = None
+            self.drift = -0.02
+        else:
+            shock = random.gauss(self.drift, self.vol)
+            if random.random() < 0.03:
+                shock += random.uniform(0.1, 0.45)
+            self.price *= math.exp(shock)
+
+
+async def run_sim_feed(duration: float = 30.0, forever: bool = False) -> None:
+    bot.feed_source = FEED_SIM
+    bot.feed_detail = ("Simulation feed forced (FORCE_SIM_FEED=true) - not real market data" if forever
+                       else "PumpPortal unreachable - simulated launches (not real market data)")
+    bot.trade_stream = "simulated prices"
+    t_end = time.time() + duration
+    next_launch = time.time()
+    next_price = time.time() + 1.0
+    sims: Dict[str, SimToken] = {}
+    while forever or time.time() < t_end:
+        now = time.time()
+        if now >= next_launch:
+            st = SimToken()
+            sims[st.mint] = st
+            async with bot.lock:
+                bot.handle_new_token(st.info(), FEED_SIM)
+            next_launch = now + random.uniform(0.8, 2.5)
+            if len(sims) > 400:
+                for k in list(sims.keys())[:200]:
+                    if k not in bot.paper.positions:
+                        sims.pop(k, None)
+        if now >= next_price:
+            async with bot.lock:
+                for m, st in sims.items():
+                    st.step()
+                    bot.handle_price(m, st.price)
+            next_price = now + 1.0
+        await asyncio.sleep(0.25)
+    bot.feed_detail = "retrying PumpPortal..."
+
+
+# ============================================================ maintenance loops
+async def maintenance_loop() -> None:
+    while True:
+        await asyncio.sleep(1.0)
+        async with bot.lock:
+            for tr in bot.paper.tick():
+                bot.on_closed(tr)
+            bot.paper.record_equity()
+            bot.expire_waiting()
+
+
+async def broadcast_loop() -> None:
+    while True:
+        await asyncio.sleep(1.0)
+        try:
+            await bot.broadcast()
+        except Exception as e:
+            log.debug("broadcast error %s", e)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    bot.event("feed", "ApexPump started (SIM paper trading; Phantom swaps are signed only in Phantom)")
+    bot.tasks = [
+        asyncio.create_task(live_feed_loop()),
+        asyncio.create_task(rpc_poll_loop()),
+        asyncio.create_task(sol_price_loop()),
+        asyncio.create_task(goplus_worker()),
+        asyncio.create_task(maintenance_loop()),
+        asyncio.create_task(broadcast_loop()),
+    ]
+    ip = lan_ip()
+    print("\n" + "=" * 66)
+    print("  ApexPump - Solana Phantom Mobile PWA")
+    print(f"  Di komputer ini      : http://127.0.0.1:{PORT}")
+    print(f"  Dari HP (Wi-Fi sama) : http://{ip}:{PORT}")
+    print("  Phantom di HP butuh HTTPS untuk alamat selain localhost -> lihat README")
+    print("=" * 66 + "\n", flush=True)
+    yield
+    for t in bot.tasks:
+        t.cancel()
+    await asyncio.gather(*bot.tasks, return_exceptions=True)
+
+
+app = FastAPI(title="ApexPump - Solana Phantom Mobile PWA", version=APP_VERSION, lifespan=lifespan)
+
+
+# ------------------------------------------------------------------ static / PWA
+@app.get("/")
+async def index():
+    return FileResponse(STATIC_DIR / "index.html", headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/manifest.json")
+async def manifest_root():
+    return FileResponse(STATIC_DIR / "manifest.json", media_type="application/manifest+json")
+
+
+@app.get("/sw.js")
+async def sw_root():
+    return FileResponse(STATIC_DIR / "sw.js", media_type="application/javascript",
+                        headers={"Cache-Control": "no-cache", "Service-Worker-Allowed": "/"})
+
+
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+
+# ------------------------------------------------------------------ state & controls
+@app.get("/api/state")
+async def api_state():
+    async with bot.lock:
+        return JSONResponse(bot.state())
+
+
+@app.get("/api/health")
+async def api_health():
+    return {"ok": True, "app": "ApexPump", "version": APP_VERSION, "feed_source": bot.feed_source}
+
+
+@app.post("/api/start")
+async def api_start():
+    bot.paper.running = True
+    bot.session_running = True
+    bot.event("ctrl", "Session STARTED")
+    return {"ok": True, "running": True, "halted_reason": bot.paper.halted_reason}
+
+
+@app.post("/api/pause")
+async def api_pause():
+    bot.paper.running = False
+    bot.session_running = False
+    bot.event("ctrl", "Session PAUSED (open SIM positions still managed)")
+    return {"ok": True, "running": False}
+
+
+async def _json_body(request: Request) -> Dict[str, Any]:
+    try:
+        body = await request.json()
+        return body if isinstance(body, dict) else {}
+    except Exception:
+        return {}
+
+
+@app.post("/api/reset")
+async def api_reset(request: Request):
+    body = await _json_body(request)
+    async with bot.lock:
+        if isinstance(body.get("paper"), dict):
+            bot.paper.s.update(body["paper"])
+        bot.paper.reset()
+        bot.paper.running = True
+        bot.session_running = True
+        bot.session_started = time.time()
+        bot.filters.reset_stats()
+        bot.order.clear()
+        bot.watch.clear()
+        for info in bot.tokens.values():
+            info["row"]["action"] = ""
+            info["row"]["sim_result"] = None
+        bot.phantom_log.clear()
+    bot.event("ctrl", "Session RESET")
+    return {"ok": True, "summary": bot.summary()}
+
+
+@app.get("/api/summary")
+async def api_summary():
+    async with bot.lock:
+        return {"ok": True, **bot.summary()}
+
+
+@app.post("/api/stop")
+async def api_stop():
+    async with bot.lock:
+        bot.paper.running = False
+        bot.session_running = False
+        for tr in bot.paper.close_all("Session Stopped"):
+            bot.on_closed(tr)
+        s = bot.summary()
+    bot.event("ctrl", "Session STOPPED")
+    return {"ok": True, **s}
+
+
+@app.post("/api/close_all")
+async def api_close_all():
+    async with bot.lock:
+        closed = bot.paper.close_all("Manual Close")
+        for tr in closed:
+            bot.on_closed(tr)
+    return {"ok": True, "closed": len(closed)}
+
+
+@app.get("/api/token/{mint}")
+async def api_token(mint: str):
+    async with bot.lock:
+        v = bot.token_view(mint)
+        if v is None:
+            return JSONResponse({"ok": False, "error": "token not found (may have expired)"}, status_code=404)
+        return {"ok": True, "token": v}
+
+
+@app.post("/api/active/{mint}")
+async def api_active(mint: str):
+    async with bot.lock:
+        if mint not in bot.tokens:
+            return JSONResponse({"ok": False, "error": "token not found"}, status_code=404)
+        bot.active_mint = mint
+        info = bot.tokens[mint]
+        if bot.feed_source == FEED_LIVE and info.get("bonding_curve_key") and mint not in bot.watch:
+            bot.watch[mint] = {"curve": info["bonding_curve_key"], "until": time.time() + 300, "kind": "view"}
+        return {"ok": True, "token": bot.token_view(mint)}
+
+
+@app.post("/api/settings")
+async def api_settings(request: Request):
+    body = await _json_body(request)
+    try:
+        async with bot.lock:
+            f = body.get("filters") if isinstance(body.get("filters"), dict) else body
+            applied_f = bot.filters.s.update(f if isinstance(f, dict) else {})
+            applied_p = bot.paper.s.update(body.get("paper") if isinstance(body.get("paper"), dict) else {})
+            for mint, info in bot.tokens.items():
+                if info["row"]["verdict"] == "WAITING":
+                    bot._reevaluate(mint)
+    except (TypeError, ValueError) as e:
+        return JSONResponse({"ok": False, "error": f"invalid value: {e}"}, status_code=400)
+    bot.event("ctrl", "Settings updated")
+    return {"ok": True, "filters": bot.filters.s.to_dict(), "paper": bot.paper.s.to_dict(),
+            "applied": {"filters": applied_f, "paper": applied_p}}
+
+
+# ------------------------------------------------------------------ Phantom (non-custodial helpers)
+async def rpc_call(method: str, params: list, timeout: float = 8.0) -> Any:
+    res = await asyncio.to_thread(_http_json, SOLANA_RPC_URL,
+                                  {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}, timeout)
+    if "error" in res:
+        raise RuntimeError(str(res["error"])[:200])
+    return res.get("result")
+
+
+@app.get("/api/phantom/balance/{pubkey}")
+async def api_phantom_balance(pubkey: str):
+    if not valid_pubkey(pubkey):
+        return JSONResponse({"ok": False, "error": "invalid Solana public key"}, status_code=400)
+    try:
+        r = await rpc_call("getBalance", [pubkey, {"commitment": "confirmed"}])
+        lamports = int(r["value"])
+    except Exception as e:
+        return JSONResponse({"ok": False, "error": f"RPC getBalance failed: {type(e).__name__}",
+                             "sol_usd": bot.sol_usd}, status_code=502)
+    sol = lamports / LAMPORTS
+    return {"ok": True, "pubkey": pubkey, "lamports": lamports, "sol": round(sol, 9),
+            "sol_usd": round(bot.sol_usd, 4), "usd": round(sol * bot.sol_usd, 2)}
+
+
+@app.get("/api/phantom/token-balance/{pubkey}/{mint}")
+async def api_phantom_token_balance(pubkey: str, mint: str):
+    if not valid_pubkey(pubkey) or not valid_pubkey(mint):
+        return JSONResponse({"ok": False, "error": "invalid public key or mint"}, status_code=400)
+    try:
+        r = await rpc_call("getTokenAccountsByOwner",
+                           [pubkey, {"mint": mint}, {"encoding": "jsonParsed", "commitment": "confirmed"}])
+        total = 0.0
+        raw = 0
+        dec = 6
+        for acc in r.get("value", []):
+            ta = acc["account"]["data"]["parsed"]["info"]["tokenAmount"]
+            total += float(ta.get("uiAmount") or 0)
+            raw += int(ta.get("amount") or 0)
+            dec = int(ta.get("decimals") or 6)
+    except Exception as e:
+        return JSONResponse({"ok": False, "error": f"RPC failed: {type(e).__name__}"}, status_code=502)
+    info = bot.tokens.get(mint)
+    value_usd = round(total * info["price_sol"] * bot.sol_usd, 4) if info else None
+    return {"ok": True, "amount": total, "raw": str(raw), "decimals": dec, "value_usd": value_usd}
+
+
+def _build_pumpportal(pubkey: str, action: str, mint: str, amount: Any, denom_sol: bool,
+                      slippage: float, priority_fee: float, pool: str) -> bytes:
+    form = urllib.parse.urlencode({
+        "publicKey": pubkey, "action": action, "mint": mint, "amount": str(amount),
+        "denominatedInSol": "true" if denom_sol else "false", "slippage": str(slippage),
+        "priorityFee": str(priority_fee), "pool": pool,
+    }).encode()
+    status, ctype, body = _http(PUMPPORTAL_TRADE_LOCAL, form, timeout=12.0,
+                                headers={"Content-Type": "application/x-www-form-urlencoded"}, raw=True)
+    if status != 200 or len(body) < 100:
+        raise RuntimeError(f"PumpPortal trade-local HTTP {status}: {body[:160]!r}")
+    return body
+
+
+def _build_jupiter(pubkey: str, action: str, mint: str, amount_raw: int, slippage: float,
+                   priority_fee: float) -> Dict[str, Any]:
+    in_mint, out_mint = (SOL_MINT, mint) if action == "buy" else (mint, SOL_MINT)
+    bps = int(max(1, min(9000, round(slippage * 100))))
+    last_err = "no jupiter endpoint reachable"
+    for base in JUPITER_BASES:
+        try:
+            q = _http(f"{base}/quote?inputMint={in_mint}&outputMint={out_mint}&amount={amount_raw}"
+                      f"&slippageBps={bps}", timeout=10.0)
+            if not isinstance(q, dict) or "outAmount" not in q:
+                raise RuntimeError(f"bad quote: {str(q)[:120]}")
+            prio: Any = int(priority_fee * LAMPORTS) if priority_fee > 0 else "auto"
+            s = _http(f"{base}/swap", {"quoteResponse": q, "userPublicKey": pubkey, "wrapAndUnwrapSol": True,
+                                       "dynamicComputeUnitLimit": True,
+                                       "prioritizationFeeLamports": prio}, timeout=12.0)
+            tx_b64 = s.get("swapTransaction")
+            if not tx_b64:
+                raise RuntimeError(f"no swapTransaction: {str(s)[:120]}")
+            return {"tx": base64.b64decode(tx_b64),
+                    "quote": {"inAmount": q.get("inAmount"), "outAmount": q.get("outAmount"),
+                              "priceImpactPct": q.get("priceImpactPct")},
+                    "endpoint": base}
+        except urllib.error.HTTPError as e:
+            try:
+                last_err = f"{base}: HTTP {e.code} {e.read()[:160].decode(errors='ignore')}"
+            except Exception:
+                last_err = f"{base}: HTTP {e.code}"
+        except Exception as e:
+            last_err = f"{base}: {type(e).__name__} {str(e)[:120]}"
+    raise RuntimeError(last_err)
+
+
+@app.post("/api/phantom/build-swap")
+async def api_build_swap(request: Request):
+    """Build an UNSIGNED swap transaction for the connected Phantom wallet. Nothing is signed or sent here."""
+    body = await _json_body(request)
+    for forbidden in ("privateKey", "secretKey", "seed", "seedPhrase", "mnemonic", "private_key"):
+        if forbidden in body:
+            return JSONResponse({"ok": False, "error": "This app never accepts private keys or seed phrases."},
+                                status_code=400)
+    pubkey = body.get("publicKey")
+    mint = body.get("mint")
+    action = str(body.get("action", "buy")).lower()
+    if not valid_pubkey(pubkey):
+        return JSONResponse({"ok": False, "error": "invalid Phantom public key"}, status_code=400)
+    if not valid_pubkey(mint) or str(mint).startswith("SIM"):
+        return JSONResponse({"ok": False, "error": "invalid or simulated token mint - real swaps need a real pump.fun token"},
+                            status_code=400)
+    if action not in ("buy", "sell"):
+        return JSONResponse({"ok": False, "error": "action must be buy or sell"}, status_code=400)
+    amount = body.get("amount", 0.02)
+    denom_sol = bool(body.get("denominatedInSol", action == "buy"))
+    try:
+        slippage = float(body.get("slippage", DEFAULT_SLIPPAGE))
+        priority_fee = float(body.get("priorityFee", DEFAULT_PRIORITY_FEE))
+    except (TypeError, ValueError):
+        return JSONResponse({"ok": False, "error": "invalid slippage/priorityFee"}, status_code=400)
+    slippage = max(0.1, min(90.0, slippage))
+    priority_fee = max(0.0, min(0.05, priority_fee))
+    pool = str(body.get("pool", "auto"))
+    prefer = str(body.get("prefer", "auto"))
+
+    pct_sell = isinstance(amount, str) and amount.strip().endswith("%")
+    if pct_sell:
+        if action != "sell":
+            return JSONResponse({"ok": False, "error": "percentage amount only valid for sell"}, status_code=400)
+    else:
+        try:
+            amount = float(amount)
+        except (TypeError, ValueError):
+            return JSONResponse({"ok": False, "error": "invalid amount"}, status_code=400)
+        if amount <= 0 or (denom_sol and amount > 100):
+            return JSONResponse({"ok": False, "error": "amount out of range"}, status_code=400)
+
+    errors: List[str] = []
+    info = bot.tokens.get(mint, {})
+    graduated = bool(info.get("complete"))
+    order = ["jupiter", "pumpportal"] if (prefer == "jupiter" or (graduated and prefer == "auto")) \
+        else ["pumpportal", "jupiter"]
+    if prefer == "pumpportal":
+        order = ["pumpportal", "jupiter"]
+
+    for src in order:
+        try:
+            if src == "pumpportal":
+                tx = await asyncio.to_thread(_build_pumpportal, pubkey, action, mint, amount, denom_sol,
+                                             slippage, priority_fee, pool)
+                return {"ok": True, "source": "pumpportal", "transaction": base64.b64encode(tx).decode(),
+                        "action": action, "mint": mint, "amount": amount, "slippage": slippage,
+                        "note": "unsigned transaction - approve it inside Phantom"}
+            if pct_sell:
+                pct = float(str(amount).strip().rstrip("%"))
+                bal = await rpc_call("getTokenAccountsByOwner",
+                                     [pubkey, {"mint": mint}, {"encoding": "jsonParsed", "commitment": "confirmed"}])
+                raw_total = sum(int(a["account"]["data"]["parsed"]["info"]["tokenAmount"]["amount"])
+                                for a in bal.get("value", []))
+                amount_raw = int(raw_total * max(0.0, min(100.0, pct)) / 100.0)
+            elif denom_sol:
+                amount_raw = int(float(amount) * LAMPORTS)
+            else:
+                amount_raw = int(float(amount) * TOKEN_DECIMALS)
+            if amount_raw <= 0:
+                raise RuntimeError("token balance is zero - nothing to sell")
+            j = await asyncio.to_thread(_build_jupiter, pubkey, action, mint, amount_raw, slippage, priority_fee)
+            return {"ok": True, "source": "jupiter", "transaction": base64.b64encode(j["tx"]).decode(),
+                    "action": action, "mint": mint, "amount": amount, "slippage": slippage,
+                    "quote": j["quote"], "endpoint": j["endpoint"],
+                    "note": "unsigned transaction - approve it inside Phantom"}
+        except Exception as e:
+            errors.append(f"{src}: {str(e)[:200]}")
+    return JSONResponse({"ok": False, "error": "could not build swap transaction", "details": errors},
+                        status_code=502)
+
+
+@app.post("/api/phantom/log")
+async def api_phantom_log(request: Request):
+    body = await _json_body(request)
+    sig = str(body.get("signature", ""))[:100]
+    if not sig:
+        return JSONResponse({"ok": False, "error": "missing signature"}, status_code=400)
+    bot.phantom_log.append({"t": time.time(), "signature": sig, "action": str(body.get("action", ""))[:10],
+                            "mint": str(body.get("mint", ""))[:50], "symbol": str(body.get("symbol", ""))[:20]})
+    bot.phantom_log = bot.phantom_log[-100:]
+    return {"ok": True}
+
+
+@app.get("/api/phantom/log")
+async def api_phantom_log_get():
+    return {"ok": True, "log": list(reversed(bot.phantom_log))}
+
+
+@app.websocket("/ws")
+async def ws_endpoint(ws: WebSocket):
+    await ws.accept()
+    bot.clients.add(ws)
+    try:
+        async with bot.lock:
+            await ws.send_text(json.dumps({"type": "state", "data": bot.state()}))
+        while True:
+            await ws.receive_text()
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        pass
+    finally:
+        bot.clients.discard(ws)
+
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host=HOST, port=PORT, log_level="info")
