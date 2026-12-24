@@ -86,8 +86,11 @@ def load_burner_keypair():
                 return None
             blob = bytes(int(x) & 0xFF for x in arr)
         else:
-            import base58
-            blob = base58.b58decode(raw)
+            try:
+                return Keypair.from_base58_string(raw)
+            except Exception:
+                import base58
+                blob = base58.b58decode(raw)
         if len(blob) == 64:
             return Keypair.from_bytes(blob)
         if len(blob) == 32:

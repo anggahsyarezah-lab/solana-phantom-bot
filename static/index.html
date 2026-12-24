@@ -7,6 +7,8 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black">
 <meta name="mobile-web-app-capable" content="yes">
+<meta http-equiv="Cache-Control" content="no-store, no-cache, must-revalidate, max-age=0">
+<meta http-equiv="Pragma" content="no-cache">
 <title>ApexPump - Solana Bot</title>
 <link rel="manifest" href="/manifest.json">
 <link rel="icon" type="image/png" href="/static/icon-192.png">
@@ -189,6 +191,12 @@
   .autorow button{border:1px solid #262626;border-radius:8px;padding:8px 10px;font-size:12px;font-weight:700}
   .autorow .g{background:var(--green);color:#000;border-color:var(--green)}
   .autorow .r{border-color:rgba(255,59,92,.6);color:var(--red)}
+  .genbox{border:1px solid #1f1f1f;border-radius:12px;padding:12px;margin:10px 0;background:#070707}
+  .genbox h4{margin:0 0 8px;font-size:12px;letter-spacing:1px}
+  .genline{margin-top:8px}
+  .genline span{display:block;font-size:10px;color:var(--muted);letter-spacing:1px}
+  .genline b{display:block;word-break:break-all;font-size:12px;margin-top:3px}
+  .genwarn{font-size:11px;color:var(--amber);line-height:1.45;margin-top:8px}
   @media (min-width:700px){ .big{font-size:60px} canvas#chart{height:230px} }
 </style>
 </head>
@@ -269,6 +277,20 @@
   <!-- Auto bot -->
   <section class="auto" id="autoPanel">
     <div class="feedhead"><h3>AUTO BOT</h3><span id="autoStatus">PAUSED</span></div>
+    <div class="genbox" id="burnerGen">
+      <h4>BUAT BURNER WALLET BARU</h4>
+      <div class="autorow"><button class="g" id="btnGenBurner">Generate New Burner Wallet</button>
+        <button id="btnToggleGen">Hide / Show</button></div>
+      <div id="genFields" style="display:none">
+        <div class="genline"><span>BURNER PUBLIC ADDRESS</span><b class="mono" id="genPub">—</b></div>
+        <div class="autorow"><button id="copyGenPub">Copy Address</button></div>
+        <div class="genline"><span>BURNER PRIVATE KEY (BASE58)</span><b class="mono" id="genPriv">••••••••</b></div>
+        <div class="autorow"><button id="toggleGenPriv">Show / Hide</button><button id="copyGenPriv">Copy Private Key</button></div>
+        <div class="genline"><span>MAIN PHANTOM ADDRESS (BOT_OWNER_WALLET)</span><b class="mono" id="genOwner">—</b></div>
+        <div class="autorow"><button id="copyGenOwner">Copy Main Wallet</button></div>
+        <div class="genwarn">Private key hanya tampil sekali di layar ini sampai halaman ditutup/refresh. Salin ke kartu Secrets (<b>BOT_BURNER_PRIVATE_KEY</b> &amp; <b>BOT_OWNER_WALLET</b>). Opsional: impor ke Phantom via <i>Impor Kunci Pribadi</i>. Isi saldo kecil dulu. Kunci tidak dikirim ke server dan tidak disimpan di browser.</div>
+      </div>
+    </div>
     <div class="autogrid">
       <div class="box"><span>BURNER WALLET</span><b class="mono" id="autoBurner">—</b></div>
       <div class="box"><span>BURNER SOL</span><b class="mono" id="autoSol">—</b></div>
@@ -877,10 +899,83 @@ async function liveSell(mint, symbol, pct){
 }
 setInterval(loadPortfolio, 15000);
 
+const B58_ALPH = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+function b58encode(bytes){
+  const src = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  let zeros = 0; while (zeros < src.length && src[zeros] === 0) zeros++;
+  const digits = [0];
+  for (let i = zeros; i < src.length; i++){
+    let carry = src[i];
+    for (let j = 0; j < digits.length; j++){
+      carry += digits[j] << 8;
+      digits[j] = carry % 58;
+      carry = (carry / 58) | 0;
+    }
+    while (carry){ digits.push(carry % 58); carry = (carry / 58) | 0; }
+  }
+  let out = "1".repeat(zeros);
+  for (let i = digits.length - 1; i >= 0; i--) out += B58_ALPH[digits[i]];
+  return out;
+}
+let genSecretB58 = "";
+let genPrivShown = false;
+function renderGenOwner(){
+  $("genOwner").textContent = state.phantom.pubkey || "Connect Phantom";
+}
+function wipeGeneratedBurner(){
+  genSecretB58 = ""; genPrivShown = false;
+  if ($("genPriv")) $("genPriv").textContent = "••••••••";
+}
+window.addEventListener("pagehide", wipeGeneratedBurner);
+window.addEventListener("beforeunload", wipeGeneratedBurner);
+$("btnGenBurner").onclick = () => {
+  if (!window.solanaWeb3 || !window.solanaWeb3.Keypair){ toast("Solana library belum siap"); return; }
+  const kp = window.solanaWeb3.Keypair.generate();
+  const secret = kp.secretKey;
+  if (!secret || secret.length !== 64){ toast("Gagal membuat keypair"); return; }
+  genSecretB58 = b58encode(secret);
+  genPrivShown = false;
+  $("genPub").textContent = kp.publicKey.toString();
+  $("genPriv").textContent = "••••••••";
+  renderGenOwner();
+  $("genFields").style.display = "";
+  toast("Burner wallet dibuat di perangkat ini. Salin kuncinya sekarang.");
+};
+$("btnToggleGen").onclick = () => {
+  const box = $("genFields");
+  box.style.display = box.style.display === "none" ? "" : "none";
+};
+$("toggleGenPriv").onclick = () => {
+  if (!genSecretB58) return;
+  genPrivShown = !genPrivShown;
+  $("genPriv").textContent = genPrivShown ? genSecretB58 : "••••••••";
+};
+$("copyGenPub").onclick = async () => {
+  const v = $("genPub").textContent; if (!v || v === "—") return;
+  try{ await navigator.clipboard.writeText(v); toast("Burner address copied"); }catch(e){ toast(v); }
+};
+$("copyGenPriv").onclick = async () => {
+  if (!genSecretB58) return;
+  try{ await navigator.clipboard.writeText(genSecretB58); toast("Private key copied — paste into BOT_BURNER_PRIVATE_KEY"); }catch(e){ toast("Copy failed"); }
+};
+$("copyGenOwner").onclick = async () => {
+  const v = state.phantom.pubkey; if (!v){ toast("Connect Phantom dulu"); return; }
+  try{ await navigator.clipboard.writeText(v); toast("Main wallet copied"); }catch(e){ toast(v); }
+};
+
 async function loadAuto(){
-  if (!state.phantom.pubkey) return;
+  renderGenOwner();
+  if (!state.phantom.pubkey){
+    $("autoStatus").textContent = "NEEDS SECRETS";
+    $("genFields").style.display = "";
+    return;
+  }
   const r = await api("/api/auto/status");
-  if (r.status === 403 || r.status === 401){ $("autoTabBtn").style.display = "none"; $("autoPanel").classList.remove("show"); return; }
+  if (r.status === 403 || r.status === 401){
+    $("autoStatus").textContent = r.status === 401 ? "SIGN IN" : "OWNER ONLY";
+    $("genFields").style.display = "";
+    return;
+  }
   if (!r.ok || !r.data || !r.data.ok) return;
   $("autoTabBtn").style.display = "";
   const d = r.data;
@@ -897,9 +992,9 @@ async function loadAuto(){
   if (!$("autoReserve").value) $("autoReserve").value = c.min_sol_reserve ?? 0.015;
   $("autoPos").innerHTML = (d.positions||[]).length ? d.positions.map(p => '<div class="trow"><span>$'+esc(p.symbol)+' <span class="muted">peak '+(p.peak_pnl_pct||0).toFixed(1)+'%</span></span><span class="mono '+((p.pnl_pct||0)>=0?"green":"red")+'">'+(p.pnl_pct||0).toFixed(1)+'%</span></div>').join("") : '<div class="empty">No open auto positions.</div>';
   $("autoLog").innerHTML = (d.log||[]).slice(0,12).map(x => '<div class="trow"><span>'+esc(x.text)+'</span></div>').join("") || '<div class="empty">No auto activity yet.</div>';
+  $("genFields").style.display = d.secrets_ready ? "none" : "";
 }
 $("autoTabBtn").onclick = async () => {
-  if (!(await ensureSignedIn())) { toast("Connect owner Phantom to open AUTO BOT"); return; }
   $("autoPanel").classList.toggle("show");
   $("autoTabBtn").classList.toggle("on", $("autoPanel").classList.contains("show"));
   loadAuto();

@@ -1216,7 +1216,14 @@ app = FastAPI(
 # ------------------------------------------------------------------ static / PWA
 @app.get("/")
 async def index():
-    return FileResponse(STATIC_DIR / "index.html", headers={"Cache-Control": "no-cache"})
+    return FileResponse(
+        STATIC_DIR / "index.html",
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+            "Pragma": "no-cache",
+            "Expires": "0",
+        },
+    )
 
 
 @app.get("/manifest.json")
@@ -1227,7 +1234,8 @@ async def manifest_root():
 @app.get("/sw.js")
 async def sw_root():
     return FileResponse(STATIC_DIR / "sw.js", media_type="application/javascript",
-                        headers={"Cache-Control": "no-cache", "Service-Worker-Allowed": "/"})
+                        headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+                                 "Service-Worker-Allowed": "/"})
 
 
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
