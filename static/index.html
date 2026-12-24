@@ -1,0 +1,695 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1">
+<meta name="theme-color" content="#000000">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<meta name="mobile-web-app-capable" content="yes">
+<title>ApexPump - Solana Bot</title>
+<link rel="manifest" href="/manifest.json">
+<link rel="icon" type="image/png" href="/static/icon-192.png">
+<link rel="apple-touch-icon" href="/static/icon-192.png">
+<style>
+  :root{
+    --bg:#000000; --green:#00ff88; --red:#ff3b5c; --muted:#7a7a7a; --dim:#4a4a4a;
+    --card:#0b0b0b; --line:#1a1a1a; --amber:#ffc247;
+    --safe-b: env(safe-area-inset-bottom, 0px); --safe-t: env(safe-area-inset-top, 0px);
+  }
+  *{box-sizing:border-box; -webkit-tap-highlight-color:transparent}
+  html,body{margin:0;padding:0;background:var(--bg);color:#fff;
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Inter,Helvetica,Arial,sans-serif;
+    -webkit-font-smoothing:antialiased}
+  body{min-height:100vh}
+  .app{max-width:520px;margin:0 auto;padding:calc(10px + var(--safe-t)) 16px calc(84px + var(--safe-b));}
+  button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
+  .mono{font-variant-numeric:tabular-nums;font-feature-settings:"tnum"}
+
+  /* top bar */
+  .top{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 0 10px}
+  .brand{display:flex;align-items:center;gap:8px;font-weight:700;font-size:16px;letter-spacing:.2px;white-space:nowrap;flex:none}
+  .brand img{width:26px;height:26px;border-radius:50%}
+  .brand small{color:var(--muted);font-weight:500;font-size:11px;margin-left:2px}
+  .topright{display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end}
+  .pill{display:inline-flex;align-items:center;gap:6px;border-radius:999px;padding:6px 10px;font-size:11px;
+    border:1px solid #123; white-space:nowrap}
+  .pill .dot{width:6px;height:6px;border-radius:50%;background:var(--green);box-shadow:0 0 8px var(--green)}
+  .pill.live{color:var(--green);border-color:rgba(0,255,136,.35);background:rgba(0,255,136,.06)}
+  .pill.sim{color:var(--amber);border-color:rgba(255,194,71,.35);background:rgba(255,194,71,.06)}
+  .pill.sim .dot{background:var(--amber);box-shadow:0 0 8px var(--amber)}
+  .pill.off{color:var(--red);border-color:rgba(255,59,92,.35)}
+  .pill.off .dot{background:var(--red);box-shadow:none}
+  .wallet{border:1px solid rgba(0,255,136,.6);color:#000;background:var(--green);font-weight:700}
+  .wallet.connected{background:rgba(0,255,136,.08);color:var(--green)}
+  .wallet.open{background:#ab9ff2;border-color:#ab9ff2;color:#000}
+
+  /* balance */
+  .bal{padding:14px 0 6px}
+  .balhead{display:flex;align-items:center;gap:10px}
+  .label{font-size:11px;letter-spacing:2px;color:var(--muted);font-weight:600}
+  .toggle{display:inline-flex;border:1px solid #222;border-radius:999px;overflow:hidden}
+  .toggle button{padding:3px 10px;font-size:10px;letter-spacing:1px;font-weight:700;color:var(--muted)}
+  .toggle button.on{background:#fff;color:#000}
+  .toggle button.on.ph{background:var(--green);color:#000}
+  .big{font-size:52px;font-weight:800;letter-spacing:-1.5px;line-height:1.05;margin:6px 0 2px}
+  .big small{font-size:20px;color:var(--muted);font-weight:600;margin-left:6px;letter-spacing:0}
+  .subrow{display:flex;justify-content:space-between;align-items:flex-start;gap:10px;margin-top:6px}
+  .subL{font-size:13px}
+  .pnl{font-weight:700}
+  .green{color:var(--green)} .red{color:var(--red)} .muted{color:var(--muted)} .amber{color:var(--amber)}
+  .status{color:var(--muted);margin-top:3px;font-size:12px}
+  .subR{text-align:right;font-size:12px;color:var(--muted)}
+  .subR .clock{color:#ddd;font-size:13px}
+  .ctrls{display:flex;gap:6px;justify-content:flex-end;margin-top:6px}
+  .ctrls button{border:1px solid #262626;border-radius:8px;padding:4px 9px;font-size:11px;color:#ddd}
+  .ctrls button.primary{border-color:rgba(0,255,136,.5);color:var(--green)}
+
+  /* chart */
+  .chart{margin-top:18px;border-top:1px solid var(--line);padding-top:14px}
+  .chead{display:flex;justify-content:space-between;align-items:flex-start;gap:10px}
+  .tick{font-size:22px;font-weight:800;letter-spacing:.3px}
+  .tick .pin{font-size:10px;color:var(--muted);border:1px solid #222;border-radius:6px;padding:2px 6px;margin-left:6px;vertical-align:middle;font-weight:600}
+  .meta{font-size:12px;color:var(--muted);margin-top:3px}
+  .meta b{color:#ddd;font-weight:600}
+  .mcap{font-size:22px;font-weight:800;text-align:right;white-space:nowrap;flex:none}
+  .mcap small{display:block;font-size:10px;color:var(--muted);font-weight:600;letter-spacing:1.5px}
+  canvas#chart{width:100%;height:190px;display:block;margin-top:8px}
+  .bond{margin-top:6px}
+  .bondlab{display:flex;justify-content:space-between;font-size:11px;color:var(--muted);margin-bottom:5px;letter-spacing:.5px}
+  .bar{height:6px;border-radius:6px;background:#141414;overflow:hidden;position:relative}
+  .bar > i{display:block;height:100%;width:0;background:linear-gradient(90deg,#00b36b,var(--green));border-radius:6px;transition:width .4s}
+  .bar > u{position:absolute;top:-2px;bottom:-2px;width:1px;background:#444}
+  .checks{display:flex;flex-wrap:wrap;gap:5px;margin-top:10px}
+  .chk{font-size:10px;border:1px solid #1f1f1f;border-radius:6px;padding:3px 6px;color:#bbb}
+  .chk.pass{border-color:rgba(0,255,136,.3);color:var(--green)}
+  .chk.fail{border-color:rgba(255,59,92,.4);color:var(--red)}
+  .chk.wait{border-color:rgba(255,194,71,.4);color:var(--amber)}
+  .chk.skipped,.chk.pending,.chk.warn{color:var(--muted)}
+
+  .action{display:flex;align-items:center;gap:8px;margin-top:12px;flex-wrap:wrap}
+  .act{font-weight:800;font-size:13px;letter-spacing:.5px;padding:7px 10px;border-radius:8px;border:1px solid #222}
+  .act.buy{color:var(--green);border-color:rgba(0,255,136,.4)}
+  .act.sold{color:var(--green);border-color:rgba(0,255,136,.4);background:rgba(0,255,136,.07)}
+  .act.stop{color:var(--red);border-color:rgba(255,59,92,.4);background:rgba(255,59,92,.07)}
+  .act.rej{color:var(--red);border-color:rgba(255,59,92,.4)}
+  .act.wait{color:var(--amber);border-color:rgba(255,194,71,.4)}
+  .amt{display:inline-flex;border:1px solid #222;border-radius:8px;overflow:hidden;margin-left:auto}
+  .amt button{padding:7px 8px;font-size:11px;color:var(--muted)}
+  .amt button.on{background:#1a1a1a;color:#fff}
+  .phbtn{flex:1 1 100%;display:flex;gap:8px;margin-top:2px}
+  .phbtn button{flex:1;border-radius:10px;padding:12px 8px;font-weight:800;font-size:13px;letter-spacing:.5px}
+  .phbtn .buyph{background:var(--green);color:#000}
+  .phbtn .sellph{background:transparent;color:var(--red);border:1px solid rgba(255,59,92,.6)}
+  .phbtn button:disabled{opacity:.45}
+  .txmsg{font-size:11px;margin-top:8px;color:var(--muted);word-break:break-all}
+  .txmsg a{color:var(--green)}
+
+  /* feed */
+  .feed{margin-top:20px}
+  .feedhead{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:8px}
+  .feedhead h3{margin:0;font-size:12px;letter-spacing:2px;color:#ddd}
+  .feedhead span{font-size:11px;color:var(--muted)}
+  .card{display:flex;align-items:center;gap:10px;border:1px solid var(--line);border-left:3px solid #333;border-radius:10px;
+    padding:9px 10px;margin-bottom:7px;background:var(--card);cursor:pointer}
+  .card.rej{border-left-color:var(--red)}
+  .card.pass{border-left-color:var(--green)}
+  .card.wait{border-left-color:var(--amber)}
+  .card.active{background:#0f0f0f;border-color:#2a2a2a}
+  .kind{font-size:10px;font-weight:800;letter-spacing:1px;width:52px;flex:none}
+  .card.rej .kind{color:var(--red)} .card.pass .kind{color:var(--green)} .card.wait .kind{color:var(--amber)}
+  .cinfo{flex:1;min-width:0}
+  .cinfo .s{font-weight:700;font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cinfo .r{font-size:11px;color:var(--muted);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .tag{font-size:10px;font-weight:800;letter-spacing:1px;padding:3px 7px;border-radius:6px;flex:none}
+  .tag.skip{color:var(--red);background:rgba(255,59,92,.1)}
+  .tag.blocked{color:#fff;background:var(--red)}
+  .tag.passed{color:#000;background:var(--green)}
+  .tag.watch{color:#000;background:var(--amber)}
+  .empty{color:var(--dim);font-size:12px;padding:14px 0;text-align:center}
+
+  /* footer */
+  .footer{position:fixed;left:0;right:0;bottom:0;background:rgba(0,0,0,.94);border-top:1px solid var(--line);
+    padding:10px 8px calc(10px + var(--safe-b));backdrop-filter:blur(8px);z-index:20}
+  .fgrid{max-width:520px;margin:0 auto;display:grid;grid-template-columns:repeat(4,1fr);text-align:center}
+  .fgrid div{border-right:1px solid var(--line)}
+  .fgrid div:last-child{border-right:0}
+  .fgrid b{display:block;font-size:20px;font-weight:800}
+  .fgrid span{font-size:9px;letter-spacing:1.5px;color:var(--muted);font-weight:600}
+  .fgrid .r b{color:var(--red)} .fgrid .g b{color:var(--green)}
+
+  /* modal */
+  .modal{position:fixed;inset:0;background:rgba(0,0,0,.82);display:none;align-items:flex-end;justify-content:center;z-index:50}
+  .modal.show{display:flex}
+  .sheet{width:100%;max-width:520px;background:#070707;border:1px solid #1c1c1c;border-radius:18px 18px 0 0;
+    padding:18px 16px calc(18px + var(--safe-b));max-height:90vh;overflow:auto}
+  .sheet h2{margin:0 0 12px;font-size:14px;letter-spacing:2px}
+  .sgrid{display:grid;grid-template-columns:repeat(2,1fr);gap:8px}
+  .sgrid .box{border:1px solid var(--line);border-radius:10px;padding:10px}
+  .sgrid .box span{display:block;font-size:10px;color:var(--muted);letter-spacing:1px}
+  .sgrid .box b{font-size:18px}
+  .tlist{margin-top:12px}
+  .trow{display:flex;justify-content:space-between;font-size:12px;padding:6px 0;border-bottom:1px solid #111}
+  .sheetbtns{display:flex;gap:8px;margin-top:14px}
+  .sheetbtns button{flex:1;border-radius:10px;padding:11px;font-weight:700;border:1px solid #262626}
+  .sheetbtns .g{background:var(--green);color:#000;border-color:var(--green)}
+  .warn{font-size:11px;color:var(--muted);line-height:1.5;margin-top:12px}
+  .setrow{display:flex;justify-content:space-between;align-items:center;padding:9px 0;border-bottom:1px solid #111;font-size:13px}
+  .setrow input[type=number]{width:80px;background:#0d0d0d;border:1px solid #262626;color:#fff;border-radius:8px;padding:6px;text-align:right}
+  .switch{width:44px;height:24px;border-radius:999px;background:#222;position:relative;transition:.2s}
+  .switch.on{background:var(--green)}
+  .switch i{position:absolute;top:3px;left:3px;width:18px;height:18px;border-radius:50%;background:#fff;transition:.2s}
+  .switch.on i{left:23px}
+  .toast{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(90px + var(--safe-b));background:#111;border:1px solid #2a2a2a;
+    color:#fff;padding:9px 14px;border-radius:10px;font-size:12px;z-index:60;display:none;max-width:90vw}
+  @media (min-width:700px){ .big{font-size:60px} canvas#chart{height:230px} }
+</style>
+</head>
+<body>
+<div class="app">
+  <!-- Top bar -->
+  <div class="top">
+    <div class="brand"><img src="/static/icon-192.png" alt=""><span>ApexPump</span><small>Solana Bot</small></div>
+    <div class="topright">
+      <span id="feedPill" class="pill sim"><span class="dot"></span><span id="feedPillTxt">connecting…</span></span>
+      <button id="walletBtn" class="pill wallet">Connect Phantom</button>
+    </div>
+  </div>
+
+  <!-- Balance -->
+  <section class="bal">
+    <div class="balhead">
+      <span class="label">SESSION BALANCE</span>
+      <span class="toggle"><button id="tgSim" class="on">SIM</button><button id="tgPh">PHANTOM</button></span>
+    </div>
+    <div class="big mono" id="bigBal">$50.00</div>
+    <div class="subrow">
+      <div class="subL">
+        <div class="pnl mono" id="pnlLine">+$0.00 • 1.00x</div>
+        <div class="status" id="statusLine">• scanning</div>
+      </div>
+      <div class="subR">
+        <div class="clock mono" id="clock">--:--:--</div>
+        <div class="mono" id="sessTimer">SESSION 00:00:00</div>
+        <div class="ctrls">
+          <button id="btnStart" class="primary">Start</button>
+          <button id="btnPause">Pause</button>
+          <button id="btnSummary">Summary</button>
+          <button id="btnSettings" title="Settings">⚙</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Active token chart -->
+  <section class="chart">
+    <div class="chead">
+      <div>
+        <div class="tick" id="tokTick">$—<span class="pin" id="pinTag" style="display:none">pinned ✕</span></div>
+        <div class="meta" id="tokMeta">waiting for tokens…</div>
+      </div>
+      <div class="mcap mono green" id="tokMcap"><small>MARKET CAP</small>—</div>
+    </div>
+    <canvas id="chart"></canvas>
+    <div class="bond">
+      <div class="bondlab"><span>BONDING PROGRESS</span><span class="mono" id="bondPct">0%</span></div>
+      <div class="bar"><i id="bondBar"></i><u id="bondMin" style="left:6%"></u></div>
+    </div>
+    <div class="checks" id="checks"></div>
+    <div class="action">
+      <span class="act" id="actLabel">SCANNING</span>
+      <span class="amt" id="amtSel">
+        <button data-amt="0.02" class="on">0.02</button><button data-amt="0.05">0.05</button><button data-amt="0.1">0.1</button>
+      </span>
+      <span class="muted" style="font-size:10px">SOL</span>
+      <div class="phbtn">
+        <button class="buyph" id="btnBuyPh">BUY WITH PHANTOM</button>
+        <button class="sellph" id="btnSellPh">SELL 100%</button>
+      </div>
+    </div>
+    <div class="txmsg" id="txMsg"></div>
+  </section>
+
+  <!-- Live feed -->
+  <section class="feed">
+    <div class="feedhead"><h3>LIVE FEED</h3><span>rejects &amp; trades • tap to inspect</span></div>
+    <div id="feedList"><div class="empty">Menunggu token pump.fun…</div></div>
+  </section>
+</div>
+
+<!-- Sticky footer -->
+<div class="footer"><div class="fgrid">
+  <div><b class="mono" id="stAnalyzed">0</b><span>ANALYZED</span></div>
+  <div class="r"><b class="mono" id="stRejected">0</b><span>REJECTED</span></div>
+  <div class="r"><b class="mono" id="stRugs">0</b><span>RUGS BLOCKED</span></div>
+  <div class="g"><b class="mono" id="stTrades">0</b><span>TRADES</span></div>
+</div></div>
+
+<!-- Summary modal -->
+<div class="modal" id="summaryModal"><div class="sheet">
+  <h2>SESSION SUMMARY <span class="muted" style="font-weight:500;letter-spacing:0">• SIM</span></h2>
+  <div class="sgrid">
+    <div class="box"><span>START BALANCE</span><b class="mono" id="smStart">$50.00</b></div>
+    <div class="box"><span>FINAL BALANCE</span><b class="mono" id="smFinal">$50.00</b></div>
+    <div class="box"><span>MULTIPLIER</span><b class="mono" id="smMult">1.00x</b></div>
+    <div class="box"><span>PNL</span><b class="mono" id="smPnl">+$0.00</b></div>
+    <div class="box"><span>ANALYZED</span><b class="mono" id="smAnalyzed">0</b></div>
+    <div class="box"><span>REJECTED</span><b class="mono" id="smRejected">0</b></div>
+    <div class="box"><span>RUGS BLOCKED</span><b class="mono" id="smRugs">0</b></div>
+    <div class="box"><span>TRADES</span><b class="mono" id="smTrades">0</b></div>
+  </div>
+  <div class="tlist"><div class="label" style="margin-bottom:4px">EXECUTED TRADES (SIM)</div><div id="smTradesList"></div></div>
+  <div class="tlist" id="smPhWrap" style="display:none"><div class="label" style="margin-bottom:4px">PHANTOM TRANSACTIONS</div><div id="smPhList"></div></div>
+  <div class="warn">Hasil SIM adalah simulasi dengan fee + slippage tiruan. Meme-coin sangat berisiko: sebagian besar token baru langsung turun, dan filter 7/7 tidak menjamin token aman.</div>
+  <div class="sheetbtns">
+    <button id="smClose">Close</button>
+    <button id="smStop">Stop Session</button>
+    <button class="g" id="smReset">New Session</button>
+  </div>
+</div></div>
+
+<!-- Settings modal -->
+<div class="modal" id="settingsModal"><div class="sheet">
+  <h2>FILTER &amp; SETTINGS</h2>
+  <div class="setrow"><span>Wait for Traction (jangan beli launch 0%)</span><div class="switch on" id="setWait"><i></i></div></div>
+  <div class="setrow"><span>Min bonding % (traction)</span><input type="number" id="setMinBond" step="1" min="0" max="100"></div>
+  <div class="setrow"><span>Max bonding %</span><input type="number" id="setMaxBond" step="1" min="0" max="100"></div>
+  <div class="setrow"><span>Max dev buy %</span><input type="number" id="setDev" step="0.5" min="0" max="100"></div>
+  <div class="setrow"><span>Reject Mayhem Mode</span><div class="switch on" id="setMayhem"><i></i></div></div>
+  <div class="setrow"><span>Reject Serial Dev</span><div class="switch on" id="setSerial"><i></i></div></div>
+  <div class="setrow"><span>GoPlus token risk check</span><div class="switch on" id="setGoplus"><i></i></div></div>
+  <div class="setrow"><span>SIM take profit %</span><input type="number" id="setTP" step="1"></div>
+  <div class="setrow"><span>SIM stop loss %</span><input type="number" id="setSL" step="1"></div>
+  <div class="setrow"><span>Phantom slippage %</span><input type="number" id="setSlip" step="1" min="1" max="90"></div>
+  <div class="warn"><b>7/7 checks:</b> 1 Dev Buy Limit • 2 Liquidity / SOL Reserve • 3 Bonding Curve Window • 4 Not Mayhem Mode • 5 Creator / Serial Dev • 6 Clean Metadata / Anti-Spam • 7 GoPlus / Token Risk.<br>
+  Phantom: aplikasi ini tidak pernah meminta private key / seed phrase. Semua transaksi ditandatangani di dalam Phantom.</div>
+  <div class="sheetbtns"><button id="setClose">Close</button><button class="g" id="setSave">Save</button></div>
+</div></div>
+
+<div class="toast" id="toast"></div>
+
+<script src="https://unpkg.com/@solana/web3.js@1.95.8/lib/index.iife.min.js" crossorigin="anonymous"></script>
+<script>
+(function(){
+"use strict";
+const $ = (id) => document.getElementById(id);
+const state = { data:null, mode: localStorage.getItem("apx_mode") || "SIM", pinned:null, pinnedToken:null,
+  buyAmt: parseFloat(localStorage.getItem("apx_amt") || "0.02"), slippage: parseFloat(localStorage.getItem("apx_slip") || "15"),
+  phantom: { provider:null, pubkey:null, sol:null, usd:null, detected:false }, wsOk:false, busy:false, lastTx:null };
+
+const fmtUsd = (v, d=2) => (v<0?"-":"") + "$" + Math.abs(v||0).toLocaleString("en-US",{minimumFractionDigits:d, maximumFractionDigits:d});
+const fmtSigned = (v) => (v>=0?"+":"-") + "$" + Math.abs(v||0).toFixed(2);
+const fmtMcap = (v) => { v = v||0; if (v>=1e6) return "$"+(v/1e6).toFixed(2)+"M"; if (v>=1e3) return "$"+(v/1e3).toFixed(1)+"K"; return "$"+v.toFixed(0); };
+const short = (a) => a ? a.slice(0,4)+"..."+a.slice(-4) : "";
+const esc = (s) => String(s==null?"":s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const pad = (n) => String(n).padStart(2,"0");
+function ageTxt(sec){ sec = Math.max(0, Math.round(sec||0)); if (sec<60) return sec+"s ago"; if (sec<3600) return Math.floor(sec/60)+"m ago"; return Math.floor(sec/3600)+"h ago"; }
+let toastT=null;
+function toast(msg, ms=2600){ const t=$("toast"); t.textContent=msg; t.style.display="block"; clearTimeout(toastT); toastT=setTimeout(()=>t.style.display="none", ms); }
+async function api(path, opts){ const r = await fetch(path, opts); let j=null; try{ j = await r.json(); }catch(e){} return {status:r.status, ok:r.ok, data:j}; }
+const post = (path, body) => api(path, {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(body||{})});
+
+// ---------------------------------------------------------------- clock
+setInterval(()=>{ const d=new Date(); $("clock").textContent = pad(d.getHours())+":"+pad(d.getMinutes())+":"+pad(d.getSeconds()); }, 1000);
+
+// ---------------------------------------------------------------- websocket / polling
+let ws=null, pollT=null;
+function connectWs(){
+  try{
+    const proto = location.protocol === "https:" ? "wss://" : "ws://";
+    ws = new WebSocket(proto + location.host + "/ws");
+    ws.onopen = () => { state.wsOk = true; };
+    ws.onmessage = (e) => { try{ const m = JSON.parse(e.data); if (m.type==="state") applyState(m.data); }catch(err){} };
+    ws.onclose = () => { state.wsOk = false; setTimeout(connectWs, 2500); };
+    ws.onerror = () => { try{ ws.close(); }catch(e){} };
+  }catch(e){ state.wsOk=false; }
+}
+async function poll(){ if (!state.wsOk){ try{ const r = await api("/api/state"); if (r.ok) applyState(r.data); }catch(e){} } }
+setInterval(poll, 2000);
+
+// ---------------------------------------------------------------- render
+function applyState(d){
+  state.data = d;
+  const live = d.feed_source === "LIVE PUMP.FUN STREAM";
+  const pill = $("feedPill");
+  pill.className = "pill " + (live ? "live" : "sim");
+  $("feedPillTxt").textContent = live ? "pump.fun Connected" : "SIM Feed";
+  pill.title = d.feed_detail || "";
+
+  const p = d.paper || {};
+  if (state.mode === "SIM"){
+    $("bigBal").innerHTML = fmtUsd(p.equity_usd);
+    const pnl = p.total_pnl_usd||0;
+    $("pnlLine").innerHTML = '<span class="'+(pnl>=0?"green":"red")+'">'+fmtSigned(pnl)+' • '+((p.equity_usd||0)/(p.starting_balance_usd||50)).toFixed(2)+'x</span>';
+  } else {
+    const ph = state.phantom;
+    if (ph.pubkey){
+      $("bigBal").innerHTML = (ph.sol==null ? "…" : ph.sol.toFixed(4)) + '<small>SOL</small>';
+      $("pnlLine").innerHTML = '<span class="green">≈ ' + (ph.usd==null ? "…" : fmtUsd(ph.usd)) + '</span> <span class="muted">• ' + short(ph.pubkey) + '</span>';
+    } else {
+      $("bigBal").innerHTML = '—<small>SOL</small>';
+      $("pnlLine").innerHTML = '<span class="muted">Connect Phantom untuk melihat saldo asli</span>';
+    }
+  }
+  const running = d.session && d.session.running;
+  let st = running ? "• scanning" : "• paused";
+  if (p.halted_reason) st = "• halted: " + p.halted_reason;
+  const openPos = (p.positions||[]);
+  if (running && openPos.length) st = "• holding " + openPos.map(x => "$"+x.symbol).slice(0,2).join(", ");
+  if ((d.stats||{}).waiting) st += " • watching " + d.stats.waiting;
+  $("statusLine").textContent = st;
+  const el = Math.round((d.session||{}).elapsed_sec||0);
+  $("sessTimer").textContent = "SESSION " + pad(Math.floor(el/3600)) + ":" + pad(Math.floor(el%3600/60)) + ":" + pad(el%60);
+
+  const s = d.stats||{};
+  $("stAnalyzed").textContent = s.analyzed||0;
+  $("stRejected").textContent = s.rejected||0;
+  $("stRugs").textContent = s.rugs_blocked||0;
+  $("stTrades").textContent = s.trades||0;
+
+  renderFeed(d.feed||[]);
+  if (state.pinned){ refreshPinned(); } else { renderToken(d.active); }
+  if (d.filters) $("bondMin").style.left = Math.max(0, Math.min(100, d.filters.min_bonding_pct||0)) + "%";
+}
+
+function renderFeed(feed){
+  const box = $("feedList");
+  if (!feed.length){ box.innerHTML = '<div class="empty">Menunggu token pump.fun…</div>'; return; }
+  const activeMint = state.pinned || (state.data && state.data.active && state.data.active.mint);
+  box.innerHTML = feed.map(r => {
+    let cls = "wait", kind = "WATCH", tag = '<span class="tag watch">WATCH</span>', desc = "";
+    if (r.verdict === "REJECTED"){
+      cls = "rej"; kind = "REJECT";
+      tag = '<span class="tag '+(r.tag==="BLOCKED"?"blocked":"skip")+'">'+esc(r.tag||"SKIP")+'</span>';
+      desc = esc(r.reason) + " • " + (r.passed_checks!=null? r.passed_checks : "?") + "/7";
+    } else if (r.verdict === "PASSED"){
+      cls = "pass"; kind = (r.action === "BOUGHT" || r.sim_open) ? "BUY" : (r.action === "CLOSED" ? "SOLD" : "PASSED");
+      if (r.sim_result){ const w = r.sim_result.pnl_usd >= 0; kind = w ? "SOLD" : "STOP"; cls = w ? "pass" : "rej";
+        desc = esc(r.sim_result.reason) + " • " + fmtSigned(r.sim_result.pnl_usd); }
+      else desc = "score " + r.score + " • " + r.passed_checks + "/7 • MC " + fmtMcap(r.market_cap_usd);
+      tag = '<span class="tag passed">'+ (r.action==="BOUGHT" ? "BUY" : "PASSED") +'</span>';
+      if (r.sim_result) tag = '<span class="tag '+(r.sim_result.pnl_usd>=0?"passed":"skip")+'">'+(r.sim_result.pnl_usd>=0?"WIN":"LOSS")+'</span>';
+    } else if (r.verdict === "WAITING"){
+      desc = "waiting traction • bonding " + (r.bonding_pct||0).toFixed(1) + "% • " + r.passed_checks + "/7";
+    } else { desc = "checking…"; }
+    return '<div class="card '+cls+(r.mint===activeMint?" active":"")+'" data-mint="'+esc(r.mint)+'">' +
+      '<div class="kind">'+kind+'</div><div class="cinfo"><div class="s">$'+esc(r.symbol||"?")+' <span class="muted" style="font-weight:500;font-size:11px">'+esc(r.name||"")+'</span></div>' +
+      '<div class="r">'+desc+' • '+ageTxt(r.age_sec)+'</div></div>'+tag+'</div>';
+  }).join("");
+}
+$("feedList").addEventListener("click", async (e) => {
+  const c = e.target.closest(".card"); if (!c) return;
+  const mint = c.dataset.mint;
+  state.pinned = mint;
+  $("pinTag").style.display = "";
+  try{ const r = await post("/api/active/" + encodeURIComponent(mint)); if (r.ok) { state.pinnedToken = r.data.token; renderToken(state.pinnedToken); } }catch(err){}
+  window.scrollTo({top: 0, behavior: "smooth"});
+});
+$("pinTag").addEventListener("click", () => { state.pinned = null; state.pinnedToken = null; $("pinTag").style.display = "none"; if (state.data) renderToken(state.data.active); });
+let pinBusy = false;
+async function refreshPinned(){
+  if (pinBusy || !state.pinned) return;
+  pinBusy = true;
+  try{ const r = await api("/api/token/" + encodeURIComponent(state.pinned)); if (r.ok){ state.pinnedToken = r.data.token; renderToken(state.pinnedToken); } }
+  catch(e){} finally { pinBusy = false; }
+}
+
+let lastTok = null;
+function renderToken(t){
+  lastTok = t;
+  if (!t){ $("tokTick").childNodes[0].nodeValue = "$—"; drawChart([]); return; }
+  $("tokTick").childNodes[0].nodeValue = "$" + (t.symbol || "?");
+  let verdict = "";
+  if (t.verdict === "PASSED") verdict = ' • <span class="green">PASSED</span>';
+  else if (t.verdict === "REJECTED") verdict = ' • <span class="red">REJECT: '+esc(t.reason)+'</span>';
+  else if (t.verdict === "WAITING") verdict = ' • <span class="amber">WATCH</span>';
+  $("tokMeta").innerHTML = "launched " + ageTxt(t.age_sec) + " • <b>Analyst score " + (t.score!=null?t.score:"-") + "</b> • " + esc(t.checks_label || "") + verdict;
+  const h = t.history || [];
+  const up = h.length < 2 || h[h.length-1][1] >= h[0][1];
+  $("tokMcap").className = "mcap mono " + (up ? "green" : "red");
+  $("tokMcap").innerHTML = "<small>MARKET CAP</small>" + fmtMcap(t.market_cap_usd);
+  const bp = Math.max(0, Math.min(100, t.bonding_pct||0));
+  $("bondPct").textContent = bp.toFixed(1) + "%" + (t.complete ? " • graduated" : "");
+  $("bondBar").style.width = bp + "%";
+  $("checks").innerHTML = (t.checks||[]).map(c => '<span class="chk '+esc(c.state)+'" title="'+esc(c.detail)+'">'+(c.ok?"✓":(c.state==="wait"?"…":"✕"))+" "+c.id+". "+esc(c.name)+'</span>').join("");
+
+  // action label
+  const a = $("actLabel");
+  if (t.sim_result){
+    const win = t.sim_result.pnl_usd >= 0;
+    a.className = "act " + (win ? "sold" : "stop");
+    a.textContent = (win ? "SOLD " : "STOP ") + fmtSigned(t.sim_result.pnl_usd);
+  } else if (t.sim_open){
+    a.className = "act buy"; a.textContent = "BUY • SIM " + ((t.sim_pnl_pct||0)>=0?"+":"") + (t.sim_pnl_pct||0).toFixed(1) + "%";
+  } else if (t.verdict === "PASSED"){
+    a.className = "act buy"; a.textContent = "BUY" + (t.action && t.action.startsWith("SKIP") ? " • " + t.action : "");
+  } else if (t.verdict === "REJECTED"){
+    a.className = "act rej"; a.textContent = "REJECT • " + (t.reason || "");
+  } else if (t.verdict === "WAITING"){
+    a.className = "act wait"; a.textContent = "WATCH • waiting traction";
+  } else { a.className = "act"; a.textContent = "SCANNING"; }
+  const isSimMint = String(t.mint||"").startsWith("SIM");
+  $("btnBuyPh").disabled = state.busy || isSimMint;
+  $("btnSellPh").disabled = state.busy || isSimMint;
+  drawChart(h, up);
+}
+
+// ---------------------------------------------------------------- chart
+function drawChart(hist, up){
+  const c = $("chart"); const dpr = window.devicePixelRatio || 1;
+  const W = c.clientWidth, H = c.clientHeight;
+  if (c.width !== W*dpr || c.height !== H*dpr){ c.width = W*dpr; c.height = H*dpr; }
+  const g = c.getContext("2d"); g.setTransform(dpr,0,0,dpr,0,0);
+  g.fillStyle = "#000"; g.fillRect(0,0,W,H);
+  const padL = 4, padR = 52, padT = 10, padB = 14;
+  const pts = (hist||[]).map(p => p[1]);
+  let mn = pts.length ? Math.min.apply(null, pts) : 0, mx = pts.length ? Math.max.apply(null, pts) : 1;
+  if (mx - mn < Math.max(1, mx*0.02)){ const mid=(mx+mn)/2; mn = mid*0.95; mx = mid*1.05 + 1; }
+  const range = mx - mn; mn -= range*0.08; mx += range*0.08;
+  // grid + Y labels (market cap)
+  g.font = "10px -apple-system, Roboto, sans-serif"; g.textAlign = "left"; g.textBaseline = "middle";
+  for (let i=0;i<=4;i++){
+    const y = padT + (H-padT-padB) * i/4;
+    g.strokeStyle = "#121212"; g.lineWidth = 1; g.beginPath(); g.moveTo(padL, y); g.lineTo(W-padR, y); g.stroke();
+    const v = mx - (mx-mn) * i/4;
+    g.fillStyle = "#666"; g.fillText(fmtMcap(v), W-padR+6, y);
+  }
+  if (pts.length < 2){ g.fillStyle="#444"; g.textAlign="center"; g.fillText("collecting price data…", (W-padR)/2, H/2); return; }
+  const X = (i) => padL + (W-padL-padR) * i/(pts.length-1);
+  const Y = (v) => padT + (H-padT-padB) * (1 - (v-mn)/(mx-mn));
+  const col = up === false ? "#ff3b5c" : "#00ff88";
+  // area
+  const grad = g.createLinearGradient(0, padT, 0, H-padB);
+  grad.addColorStop(0, up === false ? "rgba(255,59,92,.22)" : "rgba(0,255,136,.22)"); grad.addColorStop(1, "rgba(0,0,0,0)");
+  g.beginPath(); g.moveTo(X(0), Y(pts[0]));
+  for (let i=1;i<pts.length;i++) g.lineTo(X(i), Y(pts[i]));
+  g.lineTo(X(pts.length-1), H-padB); g.lineTo(X(0), H-padB); g.closePath(); g.fillStyle = grad; g.fill();
+  g.beginPath(); g.moveTo(X(0), Y(pts[0]));
+  for (let i=1;i<pts.length;i++) g.lineTo(X(i), Y(pts[i]));
+  g.strokeStyle = col; g.lineWidth = 2; g.lineJoin = "round"; g.stroke();
+  const lx = X(pts.length-1), ly = Y(pts[pts.length-1]);
+  g.beginPath(); g.arc(lx, ly, 3.5, 0, Math.PI*2); g.fillStyle = col; g.fill();
+}
+window.addEventListener("resize", () => { if (lastTok) drawChart(lastTok.history, true); });
+
+// ---------------------------------------------------------------- mode toggle
+function setMode(m){
+  state.mode = m; localStorage.setItem("apx_mode", m);
+  $("tgSim").className = m==="SIM" ? "on" : "";
+  $("tgPh").className = m==="PHANTOM" ? "on ph" : "";
+  if (state.data) applyState(state.data);
+  if (m === "PHANTOM" && !state.phantom.pubkey) toast("Mode PHANTOM: hubungkan Phantom untuk melihat saldo & swap asli");
+}
+$("tgSim").onclick = () => setMode("SIM");
+$("tgPh").onclick = () => setMode("PHANTOM");
+
+// ---------------------------------------------------------------- session controls
+$("btnStart").onclick = async () => { await post("/api/start"); toast("Session started"); poll2(); };
+$("btnPause").onclick = async () => { await post("/api/pause"); toast("Session paused"); poll2(); };
+async function poll2(){ try{ const r = await api("/api/state"); if (r.ok) applyState(r.data); }catch(e){} }
+$("btnSummary").onclick = () => openSummary(false);
+
+async function openSummary(stopped){
+  const r = stopped ? await post("/api/stop") : await api("/api/summary");
+  const s = r.data || {};
+  $("smStart").textContent = fmtUsd(s.start_balance_usd);
+  $("smFinal").textContent = fmtUsd(s.final_balance_usd);
+  $("smMult").textContent = (s.multiplier||0).toFixed(2) + "x";
+  $("smMult").className = "mono " + ((s.multiplier||0) >= 1 ? "green" : "red");
+  $("smPnl").textContent = fmtSigned(s.pnl_usd||0);
+  $("smPnl").className = "mono " + ((s.pnl_usd||0) >= 0 ? "green" : "red");
+  $("smAnalyzed").textContent = s.analyzed||0; $("smRejected").textContent = s.rejected||0;
+  $("smRugs").textContent = s.rugs_blocked||0; $("smTrades").textContent = s.trades||0;
+  const tl = s.closed_trades || [];
+  $("smTradesList").innerHTML = tl.length ? tl.map(t => '<div class="trow"><span>$'+esc(t.symbol)+' <span class="muted">'+esc(t.reason)+'</span></span><span class="mono '+(t.pnl_usd>=0?"green":"red")+'">'+fmtSigned(t.pnl_usd)+' ('+(t.pnl_pct>=0?"+":"")+t.pnl_pct.toFixed(1)+'%)</span></div>').join("")
+      + (s.open_positions||[]).map(t => '<div class="trow"><span>$'+esc(t.symbol)+' <span class="muted">open</span></span><span class="mono '+(t.pnl_usd>=0?"green":"red")+'">'+fmtSigned(t.pnl_usd)+'</span></div>').join("")
+    : '<div class="empty">Belum ada trade SIM.</div>';
+  const ph = (s.phantom_log||[]);
+  $("smPhWrap").style.display = ph.length ? "" : "none";
+  $("smPhList").innerHTML = ph.map(x => '<div class="trow"><span>'+esc(x.action).toUpperCase()+' $'+esc(x.symbol)+'</span><a class="green" target="_blank" rel="noopener" href="https://solscan.io/tx/'+esc(x.signature)+'">'+esc(short(x.signature))+'</a></div>').join("");
+  $("summaryModal").classList.add("show");
+  poll2();
+}
+$("smClose").onclick = () => $("summaryModal").classList.remove("show");
+$("smStop").onclick = () => openSummary(true);
+$("smReset").onclick = async () => { await post("/api/reset"); $("summaryModal").classList.remove("show"); toast("New session started ($50 SIM)"); poll2(); };
+$("summaryModal").addEventListener("click", (e) => { if (e.target === $("summaryModal")) $("summaryModal").classList.remove("show"); });
+
+// ---------------------------------------------------------------- settings
+function sw(id, on){ $(id).className = "switch" + (on ? " on" : ""); $(id).dataset.on = on ? "1" : "0"; }
+["setWait","setMayhem","setSerial","setGoplus"].forEach(id => $(id).onclick = () => sw(id, $(id).dataset.on !== "1"));
+$("btnSettings").onclick = () => {
+  const f = (state.data && state.data.filters) || {}, p = (state.data && state.data.paper && state.data.paper.settings) || {};
+  sw("setWait", !!f.wait_for_traction); sw("setMayhem", !!f.reject_mayhem_mode); sw("setSerial", !!f.serial_dev_hard_reject); sw("setGoplus", !!f.goplus_enabled);
+  $("setMinBond").value = f.min_bonding_pct; $("setMaxBond").value = f.max_bonding_pct; $("setDev").value = f.max_dev_buy_pct;
+  $("setTP").value = p.take_profit_pct; $("setSL").value = p.stop_loss_pct; $("setSlip").value = state.slippage;
+  $("settingsModal").classList.add("show");
+};
+$("setClose").onclick = () => $("settingsModal").classList.remove("show");
+$("settingsModal").addEventListener("click", (e) => { if (e.target === $("settingsModal")) $("settingsModal").classList.remove("show"); });
+$("setSave").onclick = async () => {
+  const body = { filters: { wait_for_traction: $("setWait").dataset.on === "1", reject_mayhem_mode: $("setMayhem").dataset.on === "1",
+      serial_dev_hard_reject: $("setSerial").dataset.on === "1", goplus_enabled: $("setGoplus").dataset.on === "1",
+      min_bonding_pct: $("setMinBond").value, max_bonding_pct: $("setMaxBond").value, max_dev_buy_pct: $("setDev").value },
+    paper: { take_profit_pct: $("setTP").value, stop_loss_pct: $("setSL").value } };
+  const sl = parseFloat($("setSlip").value); if (sl > 0){ state.slippage = sl; localStorage.setItem("apx_slip", String(sl)); }
+  const r = await post("/api/settings", body);
+  toast(r.ok ? "Settings saved" : "Settings error");
+  $("settingsModal").classList.remove("show"); poll2();
+};
+
+// ---------------------------------------------------------------- amount selector
+$("amtSel").addEventListener("click", (e) => {
+  const b = e.target.closest("button"); if (!b) return;
+  state.buyAmt = parseFloat(b.dataset.amt); localStorage.setItem("apx_amt", String(state.buyAmt));
+  [...$("amtSel").children].forEach(x => x.className = x === b ? "on" : "");
+});
+[...$("amtSel").children].forEach(x => x.className = parseFloat(x.dataset.amt) === state.buyAmt ? "on" : "");
+
+// ---------------------------------------------------------------- Phantom (non-custodial)
+function getProvider(){
+  if (window.phantom && window.phantom.solana && window.phantom.solana.isPhantom) return window.phantom.solana;
+  if (window.solana && window.solana.isPhantom) return window.solana;
+  return null;
+}
+function phantomDeepLink(){
+  const ref = location.origin;
+  return "https://phantom.app/ul/browse/" + encodeURIComponent(location.href) + "?ref=" + encodeURIComponent(ref);
+}
+function refreshWalletBtn(){
+  const b = $("walletBtn"); const ph = state.phantom;
+  if (ph.pubkey){
+    b.className = "pill wallet connected";
+    b.textContent = short(ph.pubkey) + (ph.sol != null ? " • " + ph.sol.toFixed(3) + " SOL" : "");
+  } else if (!ph.detected){
+    b.className = "pill wallet open"; b.textContent = "Open in Phantom App";
+  } else { b.className = "pill wallet"; b.textContent = "Connect Phantom"; }
+}
+async function fetchBalance(){
+  const ph = state.phantom; if (!ph.pubkey) return;
+  try{
+    const r = await api("/api/phantom/balance/" + encodeURIComponent(ph.pubkey));
+    if (r.ok && r.data && r.data.ok){ ph.sol = r.data.sol; ph.usd = r.data.usd; }
+  }catch(e){}
+  refreshWalletBtn(); if (state.data) applyState(state.data);
+}
+async function connectPhantom(){
+  const provider = getProvider();
+  if (!provider){
+    if (!window.isSecureContext && location.hostname !== "localhost" && location.hostname !== "127.0.0.1"){
+      toast("Phantom butuh HTTPS. Buka versi HTTPS (mis. deploy Render) di browser Phantom.", 4500);
+    }
+    location.href = phantomDeepLink();
+    return;
+  }
+  try{
+    const resp = await provider.connect();
+    state.phantom.provider = provider;
+    state.phantom.pubkey = (resp && resp.publicKey ? resp.publicKey : provider.publicKey).toString();
+    setMode("PHANTOM");
+    await fetchBalance();
+    toast("Phantom connected: " + short(state.phantom.pubkey));
+  }catch(e){ toast("Koneksi Phantom dibatalkan / gagal"); }
+}
+$("walletBtn").onclick = () => {
+  if (state.phantom.pubkey){ setMode(state.mode === "PHANTOM" ? "SIM" : "PHANTOM"); fetchBalance(); }
+  else connectPhantom();
+};
+function initPhantom(){
+  const provider = getProvider();
+  state.phantom.detected = !!provider;
+  if (provider){
+    state.phantom.provider = provider;
+    provider.on && provider.on("disconnect", () => { state.phantom.pubkey = null; state.phantom.sol = null; refreshWalletBtn(); });
+    provider.on && provider.on("accountChanged", (pk) => { state.phantom.pubkey = pk ? pk.toString() : null; fetchBalance(); refreshWalletBtn(); });
+    // silently reconnect if previously trusted
+    provider.connect({ onlyIfTrusted: true }).then(async (resp) => {
+      state.phantom.pubkey = (resp && resp.publicKey ? resp.publicKey : provider.publicKey).toString();
+      refreshWalletBtn(); await fetchBalance();
+    }).catch(() => {});
+  }
+  refreshWalletBtn();
+}
+setTimeout(initPhantom, 300);
+setInterval(fetchBalance, 20000);
+
+function b64ToBytes(b64){ const bin = atob(b64); const out = new Uint8Array(bin.length); for (let i=0;i<bin.length;i++) out[i] = bin.charCodeAt(i); return out; }
+function txMsg(html){ $("txMsg").innerHTML = html; }
+
+async function phantomSwap(action){
+  const t = lastTok;
+  if (!t){ toast("Belum ada token aktif"); return; }
+  if (String(t.mint).startsWith("SIM")){ toast("Token dari SIM Feed tidak nyata - tidak bisa di-swap"); return; }
+  const provider = getProvider();
+  if (!provider){ txMsg('Phantom tidak terdeteksi. <a href="'+phantomDeepLink()+'">Open in Phantom App</a> lalu hubungkan wallet.'); return; }
+  if (!state.phantom.pubkey){ await connectPhantom(); if (!state.phantom.pubkey) return; }
+  if (!window.solanaWeb3 || !window.solanaWeb3.VersionedTransaction){
+    txMsg('<span class="red">Library @solana/web3.js gagal dimuat (offline / CDN diblokir). Cek koneksi internet lalu muat ulang halaman.</span>'); return;
+  }
+  if (action === "buy" && t.verdict !== "PASSED"){
+    if (!confirm("$" + t.symbol + " tidak lolos 7/7 checks (" + (t.reason || t.verdict) + "). Tetap beli dengan Phantom?")) return;
+  }
+  state.busy = true; renderToken(t);
+  try{
+    txMsg("Membuat transaksi unsigned (" + action.toUpperCase() + ")…");
+    const body = { publicKey: state.phantom.pubkey, action: action, mint: t.mint,
+      amount: action === "buy" ? state.buyAmt : "100%", denominatedInSol: action === "buy",
+      slippage: state.slippage, pool: "auto" };
+    const r = await post("/api/phantom/build-swap", body);
+    if (!r.ok || !r.data || !r.data.ok){
+      const d = (r.data && (r.data.error + (r.data.details ? " — " + r.data.details.join(" | ") : ""))) || ("HTTP " + r.status);
+      txMsg('<span class="red">Gagal membuat transaksi: ' + esc(d) + '</span>'); return;
+    }
+    const bytes = b64ToBytes(r.data.transaction);
+    let tx;
+    try { tx = window.solanaWeb3.VersionedTransaction.deserialize(bytes); }
+    catch(e){ tx = window.solanaWeb3.Transaction.from(bytes); }
+    txMsg("Menunggu Approve di Phantom (" + esc(r.data.source) + ")…");
+    const res = await provider.signAndSendTransaction(tx);
+    const sig = typeof res === "string" ? res : (res && res.signature) || "";
+    state.lastTx = sig;
+    txMsg('<span class="green">' + action.toUpperCase() + ' $' + esc(t.symbol) + ' terkirim via ' + esc(r.data.source) + '.</span> ' +
+          '<a target="_blank" rel="noopener" href="https://solscan.io/tx/' + encodeURIComponent(sig) + '">Lihat di Solscan: ' + esc(short(sig)) + '</a>');
+    post("/api/phantom/log", { signature: sig, action: action, mint: t.mint, symbol: t.symbol });
+    setTimeout(fetchBalance, 4000);
+  }catch(e){
+    const m = (e && (e.message || e.toString())) || "unknown error";
+    txMsg('<span class="red">Transaksi dibatalkan / gagal: ' + esc(m) + '</span>');
+  }finally{
+    state.busy = false; renderToken(lastTok);
+  }
+}
+$("btnBuyPh").onclick = () => phantomSwap("buy");
+$("btnSellPh").onclick = () => phantomSwap("sell");
+
+// ---------------------------------------------------------------- boot
+setMode(state.mode);
+connectWs();
+poll2();
+if ("serviceWorker" in navigator){
+  window.addEventListener("load", () => navigator.serviceWorker.register("/sw.js").catch(() => {}));
+}
+})();
+</script>
+</body>
+</html>
