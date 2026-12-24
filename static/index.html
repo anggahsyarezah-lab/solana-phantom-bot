@@ -7,6 +7,8 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black">
 <meta name="mobile-web-app-capable" content="yes">
+<meta http-equiv="Cache-Control" content="no-store, no-cache, must-revalidate, max-age=0">
+<meta http-equiv="Pragma" content="no-cache">
 <title>ApexPump - Solana Bot</title>
 <link rel="manifest" href="/manifest.json">
 <link rel="icon" type="image/png" href="/static/icon-192.png">
@@ -178,6 +180,23 @@
   .badge{font-size:10px;border:1px solid #333;border-radius:6px;padding:2px 6px;margin-left:4px;color:#bbb}
   .badge.warn{border-color:rgba(255,194,71,.5);color:var(--amber)}
   .badge.bad{border-color:rgba(255,59,92,.5);color:var(--red)}
+  .autobtn{border:1px solid #333;border-radius:999px;padding:6px 10px;font-size:11px;font-weight:800}
+  .autobtn.on{background:var(--green);color:#000;border-color:var(--green)}
+  .auto{display:none;margin-top:14px}
+  .auto.show{display:block}
+  .autogrid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+  .autogrid .box{border:1px solid var(--line);border-radius:10px;padding:10px}
+  .autogrid span{display:block;font-size:10px;color:var(--muted)}
+  .autorow{display:flex;gap:6px;flex-wrap:wrap;margin-top:10px}
+  .autorow button{border:1px solid #262626;border-radius:8px;padding:8px 10px;font-size:12px;font-weight:700}
+  .autorow .g{background:var(--green);color:#000;border-color:var(--green)}
+  .autorow .r{border-color:rgba(255,59,92,.6);color:var(--red)}
+  .genbox{border:1px solid #1f1f1f;border-radius:12px;padding:12px;margin:10px 0;background:#070707}
+  .genbox h4{margin:0 0 8px;font-size:12px;letter-spacing:1px}
+  .genline{margin-top:8px}
+  .genline span{display:block;font-size:10px;color:var(--muted);letter-spacing:1px}
+  .genline b{display:block;word-break:break-all;font-size:12px;margin-top:3px}
+  .genwarn{font-size:11px;color:var(--amber);line-height:1.45;margin-top:8px}
   @media (min-width:700px){ .big{font-size:60px} canvas#chart{height:230px} }
 </style>
 </head>
@@ -189,6 +208,7 @@
     <div class="brand"><img src="/static/icon-192.png" alt=""><span>ApexPump</span><small>Solana Bot</small></div>
     <div class="topright">
       <span id="feedPill" class="pill sim"><span class="dot"></span><span id="feedPillTxt">connecting…</span></span>
+      <button id="autoTabBtn" class="autobtn">AUTO BOT</button>
       <button id="walletBtn" class="pill wallet">Connect Phantom</button>
     </div>
   </div>
@@ -252,6 +272,45 @@
   <section class="port" id="livePort">
     <div class="feedhead"><h3>LIVE PORTFOLIO</h3><span id="portMeta">sign in to load on-chain holdings</span></div>
     <div id="portList"><div class="empty">Connect Phantom to see real SPL balances.</div></div>
+  </section>
+
+  <!-- Auto bot -->
+  <section class="auto" id="autoPanel">
+    <div class="feedhead"><h3>AUTO BOT</h3><span id="autoStatus">PAUSED</span></div>
+    <div class="genbox" id="burnerGen">
+      <h4>BUAT BURNER WALLET BARU</h4>
+      <div class="autorow"><button class="g" id="btnGenBurner">Generate New Burner Wallet</button>
+        <button id="btnToggleGen">Hide / Show</button></div>
+      <div id="genFields" style="display:none">
+        <div class="genline"><span>BURNER PUBLIC ADDRESS</span><b class="mono" id="genPub">—</b></div>
+        <div class="autorow"><button id="copyGenPub">Copy Address</button></div>
+        <div class="genline"><span>BURNER PRIVATE KEY (BASE58)</span><b class="mono" id="genPriv">••••••••</b></div>
+        <div class="autorow"><button id="toggleGenPriv">Show / Hide</button><button id="copyGenPriv">Copy Private Key</button></div>
+        <div class="genline"><span>MAIN PHANTOM ADDRESS (BOT_OWNER_WALLET)</span><b class="mono" id="genOwner">—</b></div>
+        <div class="autorow"><button id="copyGenOwner">Copy Main Wallet</button></div>
+        <div class="genwarn">Private key hanya tampil sekali di layar ini sampai halaman ditutup/refresh. Salin ke kartu Secrets (<b>BOT_BURNER_PRIVATE_KEY</b> &amp; <b>BOT_OWNER_WALLET</b>). Opsional: impor ke Phantom via <i>Impor Kunci Pribadi</i>. Isi saldo kecil dulu. Kunci tidak dikirim ke server dan tidak disimpan di browser.</div>
+      </div>
+    </div>
+    <div class="autogrid">
+      <div class="box"><span>BURNER WALLET</span><b class="mono" id="autoBurner">—</b></div>
+      <div class="box"><span>BURNER SOL</span><b class="mono" id="autoSol">—</b></div>
+      <div class="box"><span>REALIZED TODAY</span><b class="mono" id="autoPnl">0.0000 SOL</b></div>
+      <div class="box"><span>DAILY LOSS</span><b class="mono" id="autoLoss">0.0000 SOL</b></div>
+    </div>
+    <div class="autorow">
+      <button id="autoCopy">Copy Burner</button>
+      <button class="g" id="autoStart">Start</button>
+      <button id="autoStop">Stop</button>
+      <button class="r" id="autoPanic">Panic Sell All</button>
+      <button id="autoWithdraw">Withdraw to Main Phantom</button>
+    </div>
+    <div class="setrow"><span>Buy amount SOL</span><input type="number" id="autoBuyAmt" step="0.01" min="0.001"></div>
+    <div class="setrow"><span>Max open positions</span><input type="number" id="autoMaxPos" step="1" min="1"></div>
+    <div class="setrow"><span>Daily loss limit SOL</span><input type="number" id="autoDayLoss" step="0.01" min="0.001"></div>
+    <div class="setrow"><span>Min SOL reserve</span><input type="number" id="autoReserve" step="0.001" min="0.005"></div>
+    <div class="autorow"><button class="g" id="autoSave">Save Auto Config</button></div>
+    <div class="tlist" style="margin-top:12px"><div class="label">OPEN AUTO POSITIONS</div><div id="autoPos"></div></div>
+    <div class="tlist" style="margin-top:12px"><div class="label">AUTO LOG</div><div id="autoLog"></div></div>
   </section>
 
   <!-- Live feed -->
@@ -839,6 +898,121 @@ async function liveSell(mint, symbol, pct){
   finally { state.busy = false; }
 }
 setInterval(loadPortfolio, 15000);
+
+const B58_ALPH = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+function b58encode(bytes){
+  const src = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  let zeros = 0; while (zeros < src.length && src[zeros] === 0) zeros++;
+  const digits = [0];
+  for (let i = zeros; i < src.length; i++){
+    let carry = src[i];
+    for (let j = 0; j < digits.length; j++){
+      carry += digits[j] << 8;
+      digits[j] = carry % 58;
+      carry = (carry / 58) | 0;
+    }
+    while (carry){ digits.push(carry % 58); carry = (carry / 58) | 0; }
+  }
+  let out = "1".repeat(zeros);
+  for (let i = digits.length - 1; i >= 0; i--) out += B58_ALPH[digits[i]];
+  return out;
+}
+let genSecretB58 = "";
+let genPrivShown = false;
+function renderGenOwner(){
+  $("genOwner").textContent = state.phantom.pubkey || "Connect Phantom";
+}
+function wipeGeneratedBurner(){
+  genSecretB58 = ""; genPrivShown = false;
+  if ($("genPriv")) $("genPriv").textContent = "••••••••";
+}
+window.addEventListener("pagehide", wipeGeneratedBurner);
+window.addEventListener("beforeunload", wipeGeneratedBurner);
+$("btnGenBurner").onclick = () => {
+  if (!window.solanaWeb3 || !window.solanaWeb3.Keypair){ toast("Solana library belum siap"); return; }
+  const kp = window.solanaWeb3.Keypair.generate();
+  const secret = kp.secretKey;
+  if (!secret || secret.length !== 64){ toast("Gagal membuat keypair"); return; }
+  genSecretB58 = b58encode(secret);
+  genPrivShown = false;
+  $("genPub").textContent = kp.publicKey.toString();
+  $("genPriv").textContent = "••••••••";
+  renderGenOwner();
+  $("genFields").style.display = "";
+  toast("Burner wallet dibuat di perangkat ini. Salin kuncinya sekarang.");
+};
+$("btnToggleGen").onclick = () => {
+  const box = $("genFields");
+  box.style.display = box.style.display === "none" ? "" : "none";
+};
+$("toggleGenPriv").onclick = () => {
+  if (!genSecretB58) return;
+  genPrivShown = !genPrivShown;
+  $("genPriv").textContent = genPrivShown ? genSecretB58 : "••••••••";
+};
+$("copyGenPub").onclick = async () => {
+  const v = $("genPub").textContent; if (!v || v === "—") return;
+  try{ await navigator.clipboard.writeText(v); toast("Burner address copied"); }catch(e){ toast(v); }
+};
+$("copyGenPriv").onclick = async () => {
+  if (!genSecretB58) return;
+  try{ await navigator.clipboard.writeText(genSecretB58); toast("Private key copied — paste into BOT_BURNER_PRIVATE_KEY"); }catch(e){ toast("Copy failed"); }
+};
+$("copyGenOwner").onclick = async () => {
+  const v = state.phantom.pubkey; if (!v){ toast("Connect Phantom dulu"); return; }
+  try{ await navigator.clipboard.writeText(v); toast("Main wallet copied"); }catch(e){ toast(v); }
+};
+
+async function loadAuto(){
+  renderGenOwner();
+  if (!state.phantom.pubkey){
+    $("autoStatus").textContent = "NEEDS SECRETS";
+    $("genFields").style.display = "";
+    return;
+  }
+  const r = await api("/api/auto/status");
+  if (r.status === 403 || r.status === 401){
+    $("autoStatus").textContent = r.status === 401 ? "SIGN IN" : "OWNER ONLY";
+    $("genFields").style.display = "";
+    return;
+  }
+  if (!r.ok || !r.data || !r.data.ok) return;
+  $("autoTabBtn").style.display = "";
+  const d = r.data;
+  $("autoStatus").textContent = d.status || "PAUSED";
+  $("autoBurner").textContent = d.burner_pubkey ? short(d.burner_pubkey) : "needs secrets";
+  $("autoBurner").title = d.burner_pubkey || "";
+  $("autoSol").textContent = d.sol_balance==null ? "—" : Number(d.sol_balance).toFixed(4);
+  $("autoPnl").textContent = Number(d.realized_today_sol||0).toFixed(4) + " SOL";
+  $("autoLoss").textContent = Number(d.daily_loss_sol||0).toFixed(4) + " SOL";
+  const c = d.config || {};
+  if (!$("autoBuyAmt").value) $("autoBuyAmt").value = c.buy_amount_sol ?? 0.02;
+  if (!$("autoMaxPos").value) $("autoMaxPos").value = c.max_open_positions ?? 2;
+  if (!$("autoDayLoss").value) $("autoDayLoss").value = c.daily_loss_limit_sol ?? 0.1;
+  if (!$("autoReserve").value) $("autoReserve").value = c.min_sol_reserve ?? 0.015;
+  $("autoPos").innerHTML = (d.positions||[]).length ? d.positions.map(p => '<div class="trow"><span>$'+esc(p.symbol)+' <span class="muted">peak '+(p.peak_pnl_pct||0).toFixed(1)+'%</span></span><span class="mono '+((p.pnl_pct||0)>=0?"green":"red")+'">'+(p.pnl_pct||0).toFixed(1)+'%</span></div>').join("") : '<div class="empty">No open auto positions.</div>';
+  $("autoLog").innerHTML = (d.log||[]).slice(0,12).map(x => '<div class="trow"><span>'+esc(x.text)+'</span></div>').join("") || '<div class="empty">No auto activity yet.</div>';
+  $("genFields").style.display = d.secrets_ready ? "none" : "";
+}
+$("autoTabBtn").onclick = async () => {
+  $("autoPanel").classList.toggle("show");
+  $("autoTabBtn").classList.toggle("on", $("autoPanel").classList.contains("show"));
+  loadAuto();
+};
+$("autoCopy").onclick = async () => {
+  const pk = $("autoBurner").title; if (!pk) return;
+  try{ await navigator.clipboard.writeText(pk); toast("Burner address copied"); }catch(e){ toast(pk); }
+};
+$("autoStart").onclick = async () => { const r = await post("/api/auto/start"); toast(r.ok ? "AUTO BOT started" : ((r.data&&r.data.error)||"start failed")); loadAuto(); };
+$("autoStop").onclick = async () => { const r = await post("/api/auto/stop"); toast(r.ok ? "AUTO BOT paused" : "stop failed"); loadAuto(); };
+$("autoPanic").onclick = async () => { if (!confirm("Panic sell all burner positions?")) return; const r = await post("/api/auto/panic"); toast(r.ok ? "Panic sell sent" : "panic failed"); loadAuto(); };
+$("autoWithdraw").onclick = async () => { if (!confirm("Withdraw burner SOL to your main Phantom wallet?")) return; const r = await post("/api/auto/withdraw", {}); toast(r.ok ? "Withdraw sent" : ((r.data&&r.data.error)||"withdraw failed")); loadAuto(); };
+$("autoSave").onclick = async () => {
+  const r = await post("/api/auto/config", { buy_amount_sol: $("autoBuyAmt").value, max_open_positions: $("autoMaxPos").value,
+    daily_loss_limit_sol: $("autoDayLoss").value, min_sol_reserve: $("autoReserve").value });
+  toast(r.ok ? "Auto config saved" : "config failed"); loadAuto();
+};
+setInterval(loadAuto, 8000);
 
 // ---------------------------------------------------------------- boot
 setMode(state.mode);
