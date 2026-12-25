@@ -29,6 +29,7 @@ import math
 import os
 import random
 import re
+import secrets
 import socket
 import struct
 import time
@@ -1518,12 +1519,33 @@ def _client_ip(request: Request) -> str:
 
 
 def _cookie_secure(request: Request) -> bool:
+    host = (request.headers.get("host") or "").split(":")[0].lower()
+    if host in ("localhost", "127.0.0.1"):
+        return False
     proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "").lower()
-    return proto == "https"
+    return proto == "https" or host.endswith(".grok.bot")
+
+
+def _request_session_token(request: Request) -> str:
+    auth = (request.headers.get("authorization") or "").strip()
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    header = (request.headers.get("x-apex-session") or "").strip()
+    if header:
+        return header
+    return (request.cookies.get(COOKIE_NAME) or "").strip()
 
 
 def _session_wallet(request: Request) -> Optional[str]:
-    pubkey = read_session_cookie(request.cookies.get(COOKIE_NAME))
+    token = _request_session_token(request)
+    pubkey = None
+    try:
+        import auth_store
+        pubkey = auth_store.read_session(token)
+    except Exception:
+        pubkey = None
+    if not pubkey:
+        pubkey = read_session_cookie(token)
     if pubkey and valid_pubkey(pubkey):
         return pubkey
     return None
@@ -1656,16 +1678,30 @@ async def api_auth_verify(request: Request):
         return JSONResponse({"ok": False, "error": "wallet signature rejected"}, status_code=401)
     async with bot.lock:
         bot.wallet(pubkey)
-    resp = JSONResponse({"ok": True, "authenticated": True, "publicKey": pubkey})
+    token = secrets.token_urlsafe(32)
+    exp = time.time() + 14 * 24 * 3600
+    try:
+        import auth_store
+        auth_store.save_session(token, pubkey, exp)
+    except Exception as e:
+        log.warning("session persist failed: %s", type(e).__name__)
+        token = mint_session_cookie(pubkey)
+    resp = JSONResponse({"ok": True, "authenticated": True, "publicKey": pubkey, "sessionToken": token})
     resp.set_cookie(
-        COOKIE_NAME, mint_session_cookie(pubkey), httponly=True, secure=_cookie_secure(request),
-        samesite="lax", max_age=7 * 24 * 3600, path="/",
+        COOKIE_NAME, token, httponly=True, secure=True if _cookie_secure(request) else False,
+        samesite="lax", max_age=14 * 24 * 3600, path="/",
     )
     return resp
 
 
 @app.post("/api/auth/logout")
 async def api_auth_logout(request: Request):
+    token = _request_session_token(request)
+    try:
+        import auth_store
+        auth_store.delete_session(token)
+    except Exception:
+        pass
     resp = JSONResponse({"ok": True, "authenticated": False})
     resp.delete_cookie(COOKIE_NAME, path="/")
     return resp

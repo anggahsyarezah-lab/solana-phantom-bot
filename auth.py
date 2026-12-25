@@ -29,12 +29,21 @@ def _session_secret() -> bytes:
     env = os.environ.get("SESSION_SECRET", "").strip()
     if env:
         return hashlib.sha256(env.encode()).digest()
-    # Runtime-only fallback. Published restarts issue a new secret and ask
-    # wallets to sign in again; nothing secret is written into shipped files.
     cached = getattr(_session_secret, "_cached", None)
-    if cached is None:
+    if cached is not None:
+        return cached
+    # Persist the signing secret so a server restart does not invalidate sessions.
+    try:
+        import auth_store
+        stored = auth_store.get_meta("session_secret")
+        if stored:
+            cached = bytes.fromhex(stored)
+        else:
+            cached = secrets.token_bytes(32)
+            auth_store.set_meta("session_secret", cached.hex())
+    except Exception:
         cached = secrets.token_bytes(32)
-        setattr(_session_secret, "_cached", cached)
+    setattr(_session_secret, "_cached", cached)
     return cached
 
 
@@ -134,10 +143,24 @@ class NonceStore:
         nonce = secrets.token_urlsafe(24)
         issued = int(time.time())
         message = sign_in_message(pubkey, nonce, issued)
-        self._items[pubkey] = (nonce, message, issued, time.time() + NONCE_TTL_SEC)
+        exp = time.time() + NONCE_TTL_SEC
+        self._items[pubkey] = (nonce, message, issued, exp)
+        try:
+            import auth_store
+            auth_store.save_nonce(pubkey, nonce, message, exp)
+        except Exception:
+            pass
         return nonce, message, issued
 
     def consume(self, pubkey: str, nonce: str) -> Optional[str]:
+        try:
+            import auth_store
+            message = auth_store.consume_nonce(pubkey, nonce)
+            self._items.pop(pubkey, None)
+            if message:
+                return message
+        except Exception:
+            pass
         item = self._items.pop(pubkey, None)
         if not item:
             return None

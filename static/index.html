@@ -210,8 +210,11 @@
       <span id="feedPill" class="pill sim"><span class="dot"></span><span id="feedPillTxt">connecting…</span></span>
       <button id="autoTabBtn" class="autobtn">AUTO BOT</button>
       <button id="walletBtn" class="pill wallet">Connect Phantom</button>
+      <button id="loginBtn" class="pill wallet" style="display:none">Login dengan Phantom</button>
     </div>
   </div>
+
+  <div class="meta" id="authError" style="display:none;color:#ff6b81;padding:8px 12px"></div>
 
   <!-- Balance -->
   <section class="bal">
@@ -429,20 +432,61 @@ const pad = (n) => String(n).padStart(2,"0");
 function ageTxt(sec){ sec = Math.max(0, Math.round(sec||0)); if (sec<60) return sec+"s ago"; if (sec<3600) return Math.floor(sec/60)+"m ago"; return Math.floor(sec/3600)+"h ago"; }
 let toastT=null;
 function toast(msg, ms=2600){ const t=$("toast"); t.textContent=msg; t.style.display="block"; clearTimeout(toastT); toastT=setTimeout(()=>t.style.display="none", ms); }
-async function api(path, opts){ const r = await fetch(path, Object.assign({credentials:"include"}, opts||{})); let j=null; try{ j = await r.json(); }catch(e){} return {status:r.status, ok:r.ok, data:j}; }
+function sessionToken(){ try{ return localStorage.getItem("apx_session") || ""; }catch(e){ return ""; } }
+function saveSessionToken(token){ try{ if (token) localStorage.setItem("apx_session", token); else localStorage.removeItem("apx_session"); }catch(e){} }
+async function api(path, opts){
+  const headers = Object.assign({}, (opts && opts.headers) || {});
+  const token = sessionToken();
+  if (token) headers["Authorization"] = "Bearer " + token;
+  const r = await fetch(path, Object.assign({credentials:"include"}, opts||{}, {headers}));
+  let j=null; try{ j = await r.json(); }catch(e){}
+  return {status:r.status, ok:r.ok, data:j};
+}
 const post = (path, body) => api(path, {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(body||{})});
-function bytesToB64(bytes){ let s=""; const arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes); for (let i=0;i<arr.length;i++) s += String.fromCharCode(arr[i]); return btoa(s); }
-async function ensureSignedIn(){
+function bytesToB64(bytes){
+  let src = bytes;
+  if (src && src.signature) src = src.signature;
+  if (src && src.data) src = src.data;
+  if (typeof src === "string") return src;
+  const arr = src instanceof Uint8Array ? src : Uint8Array.from(src || []);
+  let s=""; for (let i=0;i<arr.length;i++) s += String.fromCharCode(arr[i]);
+  return btoa(s);
+}
+function showAuthError(msg){
+  const el = $("authError");
+  if (el){ el.style.display = ""; el.textContent = msg; }
+  toast(msg, 4200);
+}
+async function refreshAuthState(){
   const me = await api("/api/auth/me");
-  if (me.ok && me.data && me.data.authenticated && me.data.publicKey === state.phantom.pubkey) return true;
-  if (!state.phantom.provider || !state.phantom.pubkey) return false;
+  const ok = !!(me.ok && me.data && me.data.authenticated && (!state.phantom.pubkey || me.data.publicKey === state.phantom.pubkey));
+  state.signedIn = ok;
+  if ($("loginBtn")) $("loginBtn").style.display = (!ok && state.phantom.pubkey) ? "" : "none";
+  return ok;
+}
+async function ensureSignedIn(){
+  if (await refreshAuthState()) return true;
+  showAuthError("Belum login. Tap Login dengan Phantom. Popup tanda tangan tidak dibuka otomatis.");
+  return false;
+}
+async function signInWithPhantom(){
+  if (!state.phantom.provider || !state.phantom.pubkey){ showAuthError("Connect Phantom dulu."); return false; }
+  if (await refreshAuthState()) return true;
   const n = await post("/api/auth/nonce", {publicKey: state.phantom.pubkey});
-  if (!n.ok || !n.data || !n.data.ok){ toast((n.data && n.data.error) || "Gagal meminta nonce sign-in"); return false; }
-  const encoded = new TextEncoder().encode(n.data.message);
-  const signed = await state.phantom.provider.signMessage(encoded, "utf8");
-  const sig = signed && signed.signature ? signed.signature : signed;
-  const v = await post("/api/auth/verify", {publicKey: state.phantom.pubkey, nonce: n.data.nonce, signature: bytesToB64(sig)});
-  if (!v.ok || !v.data || !v.data.ok){ toast((v.data && v.data.error) || "Sign-in Phantom gagal"); return false; }
+  if (!n.ok || !n.data || !n.data.ok){ showAuthError((n.data && n.data.error) || "Gagal meminta nonce sign-in"); return false; }
+  let signed;
+  try{
+    const encoded = new TextEncoder().encode(n.data.message);
+    signed = await state.phantom.provider.signMessage(encoded, "utf8");
+  }catch(e){
+    showAuthError("Tanda tangan dibatalkan. Tap Login dengan Phantom untuk mencoba lagi.");
+    return false;
+  }
+  const v = await post("/api/auth/verify", {publicKey: state.phantom.pubkey, nonce: n.data.nonce, signature: bytesToB64(signed)});
+  if (!v.ok || !v.data || !v.data.ok){ showAuthError((v.data && v.data.error) || "Sign-in Phantom gagal. Tap Login dengan Phantom untuk mencoba lagi."); return false; }
+  if (v.data.sessionToken) saveSessionToken(v.data.sessionToken);
+  if ($("authError")) $("authError").style.display = "none";
+  await refreshAuthState();
   return true;
 }
 
@@ -764,12 +808,16 @@ async function connectPhantom(){
     state.phantom.provider = provider;
     state.phantom.pubkey = (resp && resp.publicKey ? resp.publicKey : provider.publicKey).toString();
     setMode("PHANTOM");
-    if (!(await ensureSignedIn())) return;
+    await refreshAuthState();
     await fetchBalance();
     loadPortfolio();
     toast("Phantom connected: " + short(state.phantom.pubkey));
   }catch(e){ toast("Koneksi Phantom dibatalkan / gagal"); }
 }
+$("loginBtn").onclick = async () => {
+  const ok = await signInWithPhantom();
+  if (ok){ toast("Login Phantom berhasil"); loadAuto(); loadPortfolio(); }
+};
 $("walletBtn").onclick = () => {
   if (state.phantom.pubkey){ setMode(state.mode === "PHANTOM" ? "SIM" : "PHANTOM"); fetchBalance(); }
   else connectPhantom();
@@ -785,8 +833,7 @@ function initPhantom(){
     provider.connect({ onlyIfTrusted: true }).then(async (resp) => {
       state.phantom.pubkey = (resp && resp.publicKey ? resp.publicKey : provider.publicKey).toString();
       refreshWalletBtn();
-      const me = await api("/api/auth/me");
-      if (!(me.ok && me.data && me.data.authenticated)) await ensureSignedIn();
+      await refreshAuthState();
       await fetchBalance();
       loadPortfolio();
       loadAuto();
@@ -794,7 +841,7 @@ function initPhantom(){
   }
   refreshWalletBtn();
 }
-setTimeout(initPhantom, 300);
+setTimeout(() => { refreshAuthState(); initPhantom(); }, 300);
 setInterval(fetchBalance, 20000);
 
 function b64ToBytes(b64){ const bin = atob(b64); const out = new Uint8Array(bin.length); for (let i=0;i<bin.length;i++) out[i] = bin.charCodeAt(i); return out; }
