@@ -18,6 +18,7 @@ from auto_trader import (
     sim_sell_credit,
     sim_slippage_pct,
     skim_amount,
+    traction_score,
 )
 
 
@@ -243,6 +244,52 @@ class AutoEngineTest(unittest.TestCase):
         self.assertIn("PaperMint", restored.positions)
         self.assertLess(restored.cash, 50.0)
         self.assertGreaterEqual(len(restored.equity_history), 1)
+
+    def test_second_take_profit_and_runner_trail(self) -> None:
+        bot = AutoTrader()
+        mint = "MintRunner111111111111111111111111111"
+        bot.open_position(mint, "RUN", 0.02, 1.0, 1)
+        bot.positions[mint]["partial_tp_done"] = True
+        bot.mark_price(mint, 1.85)
+        sig = bot.exit_signal(mint)
+        self.assertEqual(sig["reason"], "Second Take Profit")
+        bot.close_position(mint, 0.02, "Second Take Profit", 50.0)
+        self.assertTrue(bot.positions[mint]["second_tp_done"])
+        bot.mark_price(mint, 2.10)
+        bot.mark_price(mint, 1.80)
+        sig = bot.exit_signal(mint)
+        self.assertEqual(sig["reason"], "Trailing Stop")
+
+    def test_fast_cut_and_stall(self) -> None:
+        bot = AutoTrader()
+        mint = "MintCut11111111111111111111111111111"
+        bot.open_position(mint, "CUT", 0.02, 1.0, 1)
+        bot.mark_price(mint, 0.91)
+        self.assertEqual(bot.exit_signal(mint)["reason"], "Fast Cut")
+        mint2 = "MintStall111111111111111111111111111"
+        bot.open_position(mint2, "STL", 0.02, 1.0, 1)
+        bot.positions[mint2]["opened_at"] = time.time() - 200
+        bot.mark_price(mint2, 0.99)
+        self.assertEqual(bot.exit_signal(mint2)["reason"], "Stalled Entry")
+
+    def test_traction_and_anti_rug_rejects(self) -> None:
+        self.assertLess(traction_score({"trade_samples": 6, "buys": 5, "sells": 1, "unique_buyers": 1}), 45)
+        self.assertGreater(traction_score({"trade_samples": 8, "buys": 7, "sells": 2, "unique_buyers": 5}), 60)
+        bot = AutoTrader()
+        bot.config["min_analyst_score"] = 70
+        bot.config["confirm_sec"] = 0
+        row = {"verdict": "PASSED", "score": 90, "bonding_pct": 20, "creator": "Dev", "dev_sold": True, "trade_samples": 0}
+        self.assertEqual(bot.entry_ready("MintDev", row, 1.0, 30), "dev sold early")
+        row = {"verdict": "PASSED", "score": 90, "bonding_pct": 20, "creator": "Dev", "top10_holder_pct": 48}
+        self.assertEqual(bot.entry_ready("MintTop", row, 1.0, 30), "anti-rug flag")
+        row = {"verdict": "PASSED", "score": 90, "bonding_pct": 20, "creator": "Dev", "copycat": True}
+        self.assertEqual(bot.entry_ready("MintCopy", row, 1.0, 30), "copycat launch")
+
+    def test_readiness_lists_criteria(self) -> None:
+        ready = readiness_score({"total_trades": 4, "wins": 2, "gross_win": 0.04, "gross_loss": 0.03, "realized_pnl": 0.01, "max_drawdown_pct": 4, "fees_paid": 0.01})
+        self.assertEqual(ready["label"], "BELUM SIAP (Masih Uji Coba)")
+        self.assertTrue(any(not c["ok"] for c in ready["criteria"]))
+        self.assertIn("avg_win_sol", ready)
 
     def test_stop_clears_desired_running(self) -> None:
         bot = AutoTrader()

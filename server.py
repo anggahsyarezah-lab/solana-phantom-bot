@@ -78,6 +78,7 @@ from auto_trader import (
     secrets_ready,
     sign_unsigned_tx,
     skim_amount,
+    readiness_score,
 )
 from paper_trader import PaperSettings, PaperTrader
 
@@ -476,7 +477,7 @@ class Bot:
             "market_cap_sol": round(mcap_sol, 3), "market_cap_usd": round(mcap_sol * self.sol_usd, 0),
             "dev_buy_pct": round(t.dev_buy_pct, 2), "dev_buy_sol": round(t.dev_buy_sol, 4),
             "v_sol": round(t.v_sol, 3), "feed": feed, "mayhem": t.mayhem, "action": "",
-            "verdict": "PENDING", "sim_result": None,
+            "verdict": "PENDING", "sim_result": None, "copycat": bool(ctx.get("duplicate")),
         }
         info = {"price_sol": price_sol, "mcap_sol": mcap_sol, "row": row, "ti": t, "ctx": ctx,
                 "bonding_curve_key": t.bonding_curve_key, "anomaly": 0, "created": now,
@@ -533,6 +534,10 @@ class Bot:
                 row["buyer_growth"] = 1
         elif side == "sell":
             row["sells"] = int(row.get("sells") or 0) + 1
+            creator = str(row.get("creator") or "")
+            age = time.time() - float(info.get("created") or time.time())
+            if creator and trader == creator and age <= 180:
+                row["dev_sold"] = True
 
     def handle_price(self, mint: str, price_sol: float, complete: bool = False,
                      bonding_pct: Optional[float] = None) -> None:
@@ -686,6 +691,7 @@ class Bot:
                     "tokens_seen": auto.tokens_seen,
                     "skip_reasons": dict(sorted(auto.skip_counts.items(), key=lambda kv: -kv[1])[:8]),
                 },
+                "readiness": readiness_score(auto.ledgers["sim"] if auto.execution_mode != "sim" else auto._ledger_snapshot()),
             },
             "filters": filters.s.to_dict(),
             "check_names": CHECK_NAMES,
@@ -1373,6 +1379,8 @@ async def auto_engine_loop() -> None:
                     row["sells"] = row.get("sells") or 0
                     row["unique_buyers"] = row.get("unique_buyers") or 0
                     row["buyer_growth"] = row.get("buyer_growth") or 0
+                    row["dev_sold"] = bool(row.get("dev_sold"))
+                    row["copycat"] = bool(row.get("duplicate") or row.get("copycat"))
                     row["price_hist"] = [p[1] for p in (info.get("hist") or [])[-8:]]
                     auto.tokens_seen += 1
                     price = float(info.get("price_sol") or 0)

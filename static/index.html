@@ -289,9 +289,11 @@
     <div class="meta" id="autoMeta">uptime — • heartbeat —</div>
     <div class="genbox" id="autoPilotCard"><div class="label">LIVE AUTO-PILOT PARAMETERS</div><div id="autoPilotSummary">Bot otomatis mengatur: ukuran dari saldo burner · Max posisi mengikuti saldo · Regime: NORMAL · TP +40%/+120% · Trailing 15% · SL -20%</div></div>
     <div class="genbox" id="readyCard">
-      <div class="label">LIVE READINESS</div>
+      <div class="label">STATUS KESIAPAN LIVE</div>
       <div id="readyBadge">BELUM SIAP (Masih Uji Coba)</div>
       <div class="meta" id="readyMeta">SIM trades 0 · win rate 0% · profit factor 0 · max DD 0% · net 0 SOL · fee impact 0 SOL</div>
+      <div class="meta" id="readyInsight">Rata-rata menang 0 · rata-rata rugi 0</div>
+      <div id="readyCriteria" class="meta">Kriteria LIVE belum terpenuhi.</div>
       <div class="meta" id="readyNote">Hasil SIM setelah fee dan slippage. Ini bukan jaminan profit.</div>
       <div class="autorow"><button id="resetSim">Reset SIM (0.5 SOL)</button></div>
     </div>
@@ -1056,6 +1058,12 @@ async function loadAuto(){
   }
   if (!state.phantom.pubkey){
     if (!health.ok || !health.data || !health.data.auto_running) $("autoStatus").textContent = "SIGN IN";
+    const pub = await api("/api/state");
+    const ready = (((pub.data || {}).auto) || {}).readiness || {};
+    if (ready.label) $("readyBadge").textContent = ready.label;
+    $("readyMeta").textContent = "SIM trades " + (ready.trades || 0) + " · win rate " + (ready.win_rate || 0) + "% · profit factor " + (ready.profit_factor || 0) + " · max DD " + (ready.max_drawdown_pct || 0) + "% · net " + Number(ready.net_pnl_sol || 0).toFixed(4) + " SOL · fee impact " + Number(ready.fee_impact_sol || 0).toFixed(4) + " SOL";
+    $("readyInsight").textContent = "Win rate " + (ready.win_rate || 0) + "% · profit factor " + (ready.profit_factor || 0) + " · max DD " + (ready.max_drawdown_pct || 0) + "% · rata-rata menang " + Number(ready.avg_win_sol || 0).toFixed(4) + " SOL · rata-rata rugi " + Number(ready.avg_loss_sol || 0).toFixed(4) + " SOL";
+    $("readyCriteria").innerHTML = (ready.criteria || []).map(c => '<div>' + (c.ok ? "✓ " : "• ") + esc(c.name) + " · " + esc(c.detail || "") + (c.ok ? " · terpenuhi" : " · masih perlu") + "</div>").join("") || "Kriteria LIVE belum terpenuhi.";
     $("autoPos").innerHTML = '<div class="empty">Sign in to see open auto positions.</div>';
     $("autoHist").innerHTML = '<div class="empty">Sign in to see auto trade history.</div>';
     $("autoLog").innerHTML = '<div class="empty">Sign in to see the auto log.</div>';
@@ -1080,6 +1088,8 @@ async function loadAuto(){
   $("readyBadge").textContent = ready.label || "BELUM SIAP (Masih Uji Coba)";
   $("readyMeta").textContent = "SIM trades " + (ready.trades || 0) + " · win rate " + (ready.win_rate || 0) + "% · profit factor " + (ready.profit_factor || 0) + " · max DD " + (ready.max_drawdown_pct || 0) + "% · net " + Number(ready.net_pnl_sol || 0).toFixed(4) + " SOL · fee impact " + Number(ready.fee_impact_sol || 0).toFixed(4) + " SOL";
   $("readyNote").textContent = ready.note || "Hasil SIM setelah fee dan slippage. Ini bukan jaminan profit.";
+  $("readyInsight").textContent = "Win rate " + (ready.win_rate || 0) + "% · profit factor " + (ready.profit_factor || 0) + " · max DD " + (ready.max_drawdown_pct || 0) + "% · rata-rata menang " + Number(ready.avg_win_sol || 0).toFixed(4) + " SOL · rata-rata rugi " + Number(ready.avg_loss_sol || 0).toFixed(4) + " SOL";
+  $("readyCriteria").innerHTML = (ready.criteria || []).map(c => '<div>' + (c.ok ? "✓ " : "• ") + esc(c.name) + " · " + esc(c.detail || "") + (c.ok ? " · terpenuhi" : " · masih perlu") + "</div>").join("") || "Kriteria LIVE belum terpenuhi.";
   $("autoPilotSummary").textContent = d.pilot_summary || "Bot mengatur ukuran trade, filter, dan exit secara otomatis.";
   if ($("autoPilotOn")) $("autoPilotOn").checked = d.autopilot !== false;
   if ($("autoSkimOn")) $("autoSkimOn").checked = d.auto_skim_profit !== false;
@@ -1110,7 +1120,7 @@ async function loadAuto(){
   if (!$("autoSlip").value) $("autoSlip").value = c.slippage_pct ?? 15;
   if (!$("autoPrio").value) $("autoPrio").value = c.priority_fee_sol ?? 0.0001;
   $("autoPos").innerHTML = (d.positions||[]).length ? d.positions.map(p => '<div class="trow"><span>$'+esc(p.symbol)+' <span class="muted">peak '+(p.peak_pnl_pct||0).toFixed(1)+'%</span></span><span><span class="mono '+((p.pnl_pct||0)>=0?"green":"red")+'">'+(p.pnl_pct||0).toFixed(1)+'%</span> <button data-sell="'+esc(p.mint)+'">Sell Now</button></span></div>').join("") : '<div class="empty">No open auto positions.</div>';
-  $("autoHist").innerHTML = (d.history||[]).length ? d.history.map(h => '<div class="trow"><span>'+esc((h.side||"").toUpperCase())+' $'+esc(h.symbol||"")+'</span>'+(h.solscan ? '<a class="green" target="_blank" rel="noopener" href="'+esc(h.solscan)+'">Solscan</a>' : '')+'</div>').join("") : '<div class="empty">No auto trades yet.</div>';
+  $("autoHist").innerHTML = (d.history||[]).length ? d.history.map(h => '<div class="trow"><span>'+esc((h.side||"").toUpperCase())+' $'+esc(h.symbol||"")+' <span class="muted">'+esc(h.reason||"")+'</span></span>'+(h.solscan ? '<a class="green" target="_blank" rel="noopener" href="'+esc(h.solscan)+'">Solscan</a>' : '<span class="muted">SIM</span>')+'</div>').join("") : '<div class="empty">Belum ada trade auto.</div>';
   $("autoLog").innerHTML = (d.log||[]).slice(0,12).map(x => '<div class="trow"><span>'+esc(x.text)+'</span></div>').join("") || '<div class="empty">No auto activity yet.</div>';
   if (d.secrets_ready) $("genFields").style.display = "none";
 }

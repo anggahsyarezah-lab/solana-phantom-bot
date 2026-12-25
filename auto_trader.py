@@ -144,8 +144,17 @@ def readiness_score(ledger: Dict[str, Any]) -> Dict[str, Any]:
         "max_drawdown_pct": round(dd, 2),
         "net_pnl_sol": round(net, 6),
         "fee_impact_sol": round(fees, 6),
+        "avg_win_sol": round(gross_win / wins, 6) if wins else 0.0,
+        "avg_loss_sol": round(gross_loss / max(trades - wins, 0), 6) if trades > wins else 0.0,
         "label": label,
         "note": "Hasil SIM setelah fee dan slippage. Ini bukan jaminan profit.",
+        "criteria": [
+            {"name": "Minimal 20 trade SIM", "ok": trades >= 20, "detail": f"{trades}/20"},
+            {"name": "Win rate minimal 48%", "ok": win_rate >= 48, "detail": f"{win_rate:.1f}%"},
+            {"name": "Profit factor minimal 1.20", "ok": profit_factor >= 1.2, "detail": f"{profit_factor:.2f}"},
+            {"name": "PnL bersih positif", "ok": net > 0, "detail": f"{net:+.4f} SOL"},
+            {"name": "Max drawdown maksimal 20%", "ok": dd <= 20, "detail": f"{dd:.1f}%"},
+        ],
     }
 
 
@@ -176,12 +185,30 @@ def autopilot_sizing(balance: float, size_mult: float = 1.0) -> Dict[str, Any]:
     }
 
 
-def choose_regime(rug_ratio: float, win_rate: float, consecutive_losses: int, trade_count: int) -> str:
+def choose_regime(rug_ratio: float, win_rate: float, consecutive_losses: int, trade_count: int, profit_factor: float = 1.3) -> str:
     if float(rug_ratio) >= 0.50 or int(consecutive_losses) >= 2:
         return "DEFENSIVE"
-    if int(trade_count) >= 5 and float(win_rate) >= 60.0 and float(rug_ratio) < 0.25:
+    if int(trade_count) >= 6 and float(profit_factor) < 0.9:
+        return "DEFENSIVE"
+    if int(trade_count) >= 5 and float(win_rate) >= 60.0 and float(rug_ratio) < 0.25 and float(profit_factor) >= 1.2:
         return "MOMENTUM"
     return "NORMAL"
+
+
+def traction_score(row: Dict[str, Any]) -> float:
+    samples = int(row.get("trade_samples") or 0)
+    if samples < 4:
+        return 55.0
+    buys = float(row.get("buys") or 0)
+    sells = float(row.get("sells") or 0)
+    unique = int(row.get("unique_buyers") or 0)
+    ratio = buys / max(sells, 1.0)
+    score = 35.0 + min(30.0, unique * 6.0) + min(25.0, max(0.0, ratio - 1.0) * 18.0)
+    if unique <= 1:
+        score -= 35.0
+    if ratio < 1.0:
+        score -= 15.0
+    return max(0.0, min(100.0, score))
 
 
 def skim_amount(realized_since_skim: float, balance: float, reserve: float, working_capital: float) -> Optional[float]:
@@ -488,7 +515,8 @@ class AutoTrader:
             self.day_start_balance = self.last_balance
         if not self.autopilot:
             return
-        nxt = choose_regime(self.rug_ratio, self.rolling_win_rate(), self.consecutive_losses, len(self.recent_outcomes))
+        pf = (self.gross_win / self.gross_loss) if self.gross_loss > 0 else (1.3 if self.gross_win > 0 else 1.0)
+        nxt = choose_regime(self.rug_ratio, self.rolling_win_rate(), self.consecutive_losses, len(self.recent_outcomes), pf)
         if nxt != self.regime:
             self.event("regime", f"Switched to {nxt} mode")
             self.regime = nxt
@@ -765,6 +793,10 @@ class AutoTrader:
         top10 = row.get("top10_holder_pct")
         if row.get("holder_warning") or row.get("sniper_risk") or (top10 is not None and float(top10) >= 40.0):
             return "anti-rug flag"
+        if row.get("dev_sold"):
+            return "dev sold early"
+        if row.get("copycat"):
+            return "copycat launch"
         samples = int(row.get("trade_samples") or 0)
         if samples >= 4:
             buys = float(row.get("buys") or 0)
@@ -773,6 +805,10 @@ class AutoTrader:
                 return "weak buy pressure"
             if int(row.get("unique_buyers") or 0) < 3:
                 return "few buyers"
+            if int(row.get("unique_buyers") or 0) <= 1 and buys >= 4:
+                return "single wallet pump"
+            if traction_score(row) < 45:
+                return "weak traction"
             if int(row.get("unique_buyers") or 0) < 4 and float(row.get("buyer_growth") or 0) <= 0:
                 return "buyers not growing"
         if mcap_sol < float(self.config["min_mcap_sol"]) or mcap_sol > float(self.config["max_mcap_sol"]):
@@ -795,7 +831,9 @@ class AutoTrader:
         self.positions[mint] = {
             "mint": mint, "symbol": symbol, "creator": creator, "entry_sol": entry_sol, "token_amount": token_amount,
             "entry_price": price, "live_price": price, "peak_price": price,
-            "pnl_pct": 0.0, "peak_pnl_pct": 0.0, "opened_at": time.time(), "partial_tp_done": False,
+            "pnl_pct": 0.0, "peak_pnl_pct": 0.0, "opened_at": time.time(),
+            "partial_tp_done": False, "second_tp_done": False,
+            "entry_reason": f"skor lolos, traction {traction_score({'trade_samples': 0}):.0f}, regime {self.regime}",
         }
         self.traded[mint] = time.time()
         self.event("buy", f"Beli ${symbol} sebesar {entry_sol:.4f} SOL karena skor dan momentum lolos filter {self.regime}")
@@ -820,11 +858,19 @@ class AutoTrader:
         cfg = self.config
         if pnl <= -float(cfg["stop_loss_pct"]):
             return {"pct": 100.0, "reason": "Hard Stop Loss"}
+        if age <= 90 and pnl <= -8.0:
+            return {"pct": 100.0, "reason": "Fast Cut"}
+        if age >= 180 and float(p.get("peak_pnl_pct") or 0) < 3.0 and pnl <= 0:
+            return {"pct": 100.0, "reason": "Stalled Entry"}
         if (not p.get("partial_tp_done")) and pnl >= float(cfg["partial_tp_pct"]):
             return {"pct": float(cfg["partial_tp_sell_pct"]), "reason": "Partial Take Profit"}
+        if p.get("partial_tp_done") and (not p.get("second_tp_done")) and pnl >= float(cfg["partial_tp_pct"]) + 40.0:
+            return {"pct": 50.0, "reason": "Second Take Profit"}
         if pnl >= float(cfg["full_tp_pct"]):
             return {"pct": 100.0, "reason": "Full Take Profit"}
         trail = float(cfg.get("trailing_stop_pct") or cfg["trail_drop_pct"])
+        if p.get("partial_tp_done"):
+            trail = min(trail, 12.0)
         if pnl > 0 and peak > 0:
             peak_price = float(p.get("peak_price") or 0)
             live = float(p.get("live_price") or 0)
@@ -871,7 +917,10 @@ class AutoTrader:
         if frac >= 0.999:
             self.positions.pop(mint, None)
         else:
-            p["partial_tp_done"] = True
+            if reason == "Second Take Profit":
+                p["second_tp_done"] = True
+            else:
+                p["partial_tp_done"] = True
             p["entry_sol"] = float(p["entry_sol"]) * (1.0 - frac)
             p["token_amount"] = float(p.get("token_amount") or 0) * (1.0 - frac)
         self.event("sell", f"Jual ${p['symbol']}: {reason} · hasil {pnl:+.4f} SOL")
