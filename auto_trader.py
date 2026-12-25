@@ -360,6 +360,8 @@ class AutoTrader:
         self.slippage_bps_live = BASE_SLIPPAGE_BPS
         self.priority_fee_live = BASE_PRIORITY_FEE_SOL
         self.skip_logged: Set[str] = set()
+        self.skip_counts: Dict[str, int] = {}
+        self.tokens_seen = 0
         self.last_balance = 0.0
         self.execution_mode = "sim"
         self.ledgers = {"sim": new_ledger("sim"), "live": new_ledger("live")}
@@ -545,6 +547,7 @@ class AutoTrader:
             "mcap window": "market cap di luar zona entry",
             "confirming": "masih menunggu konfirmasi",
         }.get(reason, reason)
+        self.skip_counts[reason] = int(self.skip_counts.get(reason) or 0) + 1
         if reason != "confirming":
             self.event("skip", f"Lewati ${symbol}: {plain}")
 
@@ -699,6 +702,10 @@ class AutoTrader:
             "sim_balance": round(self.sim_balance, 6),
             "readiness": readiness_score(self.ledgers["sim"] if self.execution_mode != "sim" else self._ledger_snapshot()),
             "creator_blocklist_count": len(self.creator_blocklist),
+            "diagnostics": {
+                "tokens_seen": self.tokens_seen,
+                "skip_reasons": dict(sorted(self.skip_counts.items(), key=lambda kv: -kv[1])[:8]),
+            },
         }
 
     def buy_block(self, sol_balance: float) -> Optional[str]:
@@ -774,6 +781,9 @@ class AutoTrader:
         if not item or now - item["first"] < float(self.config["confirm_sec"]):
             return "confirming"
         prices = item.get("prices") or [price]
+        hist = [float(x) for x in (row.get("price_hist") or []) if float(x) > 0]
+        if (len(prices) < 2 or prices[-1] <= prices[0]) and len(hist) >= 2 and hist[-1] > hist[0]:
+            prices = hist[-8:]
         if len(prices) < 2 or prices[-1] <= prices[0]:
             return "no momentum"
         mom = (prices[-1] / prices[0] - 1.0) * 100.0

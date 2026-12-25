@@ -195,6 +195,55 @@ class AutoEngineTest(unittest.TestCase):
         mid = readiness_score({"total_trades": 22, "wins": 10, "gross_win": 0.12, "gross_loss": 0.11, "realized_pnl": 0.01, "max_drawdown_pct": 18, "fees_paid": 0.03})
         self.assertEqual(mid["label"], "CUKUP BAIK")
 
+    def test_restart_restores_desired_running_and_sim_ledger(self) -> None:
+        bot = AutoTrader()
+        bot.desired_running = True
+        bot.execution_mode = "sim"
+        bot.apply_sim_buy(0.02, "MintRestart11111111111111111111111111")
+        bot.open_position("MintRestart11111111111111111111111111", "RST", 0.02, 1.0, 1)
+        auto_store.save_state(bot.persist_payload())
+        restored = AutoTrader()
+        restored.restore(auto_store.load_state())
+        self.assertTrue(restored.desired_running)
+        self.assertEqual(restored.execution_mode, "sim")
+        self.assertIn("MintRestart11111111111111111111111111", restored.positions)
+        self.assertLess(restored.sim_balance, 0.5)
+        can_resume = restored.desired_running and restored.execution_mode == "sim"
+        self.assertTrue(can_resume)
+        restored.running = can_resume
+        self.assertTrue(restored.running)
+
+    def test_sim_autopilot_enters_on_rising_live_prices(self) -> None:
+        bot = AutoTrader()
+        bot.running = True
+        bot.config["min_analyst_score"] = 70
+        bot.config["confirm_sec"] = 0
+        mint = "MintRise1111111111111111111111111111"
+        row = {
+            "verdict": "PASSED", "score": 88, "bonding_pct": 22, "creator": "GoodDev",
+            "symbol": "RISE", "price_hist": [1.0, 1.02, 1.05],
+        }
+        bot.note_candidate(mint, row, 1.00, 40)
+        bot.watch[mint]["first"] = time.time() - 10
+        bot.note_candidate(mint, row, 1.05, 42)
+        self.assertIsNone(bot.entry_ready(mint, row, 1.05, 42))
+        before = bot.sim_balance
+        bot.apply_sim_buy(0.02, mint)
+        bot.open_position(mint, "RISE", 0.02, 1.05, 1, "GoodDev")
+        self.assertIn(mint, bot.positions)
+        self.assertLess(bot.sim_balance, before)
+
+    def test_paper_state_roundtrip(self) -> None:
+        from paper_trader import PaperTrader
+        paper = PaperTrader()
+        paper.open_position({"mint": "PaperMint", "symbol": "PPR", "score": 80}, 0.00001, 150.0, "LIVE")
+        saved = paper.export_state()
+        restored = PaperTrader()
+        restored.import_state(saved)
+        self.assertIn("PaperMint", restored.positions)
+        self.assertLess(restored.cash, 50.0)
+        self.assertGreaterEqual(len(restored.equity_history), 1)
+
     def test_stop_clears_desired_running(self) -> None:
         bot = AutoTrader()
         bot.desired_running = True

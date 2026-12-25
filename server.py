@@ -435,20 +435,29 @@ class Bot:
             return
         row = info["row"]
         bought = False
+        books = [(None, self.paper, row)]
         for sess in self.wallets.values():
             if not sess.session_running:
                 continue
             verdict = self._wallet_verdict(sess, info)
             if verdict["verdict"] != "PASSED":
                 continue
-            if mint in sess.paper.traded_mints:
+            books.append((sess, sess.paper, dict(row, score=verdict["score"])))
+        for sess, paper, token_row in books:
+            if sess is None and row.get("verdict") != "PASSED":
                 continue
-            block = sess.paper.can_open(mint)
+            if mint in paper.traded_mints:
+                continue
+            block = paper.can_open(mint)
             if block is None:
-                pos = sess.paper.open_position(row, info["price_sol"], self.sol_usd, row["feed"])
+                pos = paper.open_position(token_row, info["price_sol"], self.sol_usd, row["feed"])
                 if pos:
                     bought = True
-                    sess.event("buy", f"SIM BUY ${row['symbol']} | score {verdict['score']} | ${pos['size_usd']:.2f}")
+                    text = f"SIM BUY ${row['symbol']} | score {token_row.get('score')} | ${pos['size_usd']:.2f}"
+                    if sess is None:
+                        self.event("buy", text)
+                    else:
+                        sess.event("buy", text)
                     if row["feed"] == FEED_LIVE and info.get("bonding_curve_key"):
                         self.watch[mint] = {"curve": info["bonding_curve_key"], "until": time.time() + 3600, "kind": "pos"}
         if bought:
@@ -558,6 +567,9 @@ class Bot:
         row = info["row"]
         if row["verdict"] in ("WAITING", "PASSED") or mint in self.held_mints():
             self._reevaluate(mint)
+        trade = self.paper.on_price(mint, price_sol, complete=complete)
+        if trade:
+            self.on_closed(trade, None)
         for sess in self.wallets.values():
             trade = sess.paper.on_price(mint, price_sol, complete=complete)
             if trade:
@@ -662,6 +674,18 @@ class Bot:
                 "elapsed_sec": round(now - started, 0),
             },
             "paper": p,
+            "auto": {
+                "running": bool(auto.running),
+                "desired_running": bool(auto.desired_running),
+                "execution_mode": auto.execution_mode,
+                "sim_balance": round(auto.sim_balance, 6),
+                "sim_trades": int(auto.total_trades),
+                "open_positions": len(auto.positions),
+                "diagnostics": {
+                    "tokens_seen": auto.tokens_seen,
+                    "skip_reasons": dict(sorted(auto.skip_counts.items(), key=lambda kv: -kv[1])[:8]),
+                },
+            },
             "filters": filters.s.to_dict(),
             "check_names": CHECK_NAMES,
             "stats": {**stats, "waiting": waiting, "trades": p["closed_count"] + p["active_positions"]},
@@ -813,6 +837,7 @@ def parse_new_token(d: Dict[str, Any]) -> Optional[TokenInfo]:
 
 async def live_feed_loop() -> None:
     backoff = 20.0
+    feed_failures = 0
     while True:
         if FORCE_SIM or websockets is None:
             await run_sim_feed(forever=True)
@@ -827,6 +852,7 @@ async def live_feed_loop() -> None:
                 bot.feed_source = FEED_LIVE
                 bot.feed_detail = "PumpPortal websocket connected (real pump.fun launches)"
                 backoff = 20.0
+                feed_failures = 0
                 trade_denied = not PUMPPORTAL_API_KEY
                 bot.trade_stream = ("RPC polling of bonding curves" if trade_denied
                                     else "PumpPortal token trades + RPC polling")
@@ -842,9 +868,10 @@ async def live_feed_loop() -> None:
                             subscribed.update(keys)
                         last_sub = time.time()
                     try:
-                        raw = await asyncio.wait_for(ws.recv(), timeout=45)
+                        raw = await asyncio.wait_for(ws.recv(), timeout=90)
                     except asyncio.TimeoutError:
-                        raise ConnectionError("PumpPortal stream timeout (no messages for 45s)")
+                        # A quiet stretch is not a disconnect. Keep the socket and Auto-Pilot alive.
+                        continue
                     try:
                         d = json.loads(raw)
                     except Exception:
@@ -878,11 +905,20 @@ async def live_feed_loop() -> None:
         except asyncio.CancelledError:
             raise
         except Exception as e:
+            was_live = bot.feed_source == FEED_LIVE
             bot.live_connected = False
             log.warning("PumpPortal unavailable: %s: %s", type(e).__name__, e)
-            bot.event("feed", f"PumpPortal unavailable ({type(e).__name__}) -> OFFLINE SIM FEED")
-            await run_sim_feed(duration=backoff)
-            backoff = min(backoff * 2, 120.0)
+            bot.feed_detail = f"PumpPortal reconnecting ({type(e).__name__})"
+            bot.event("feed", f"PumpPortal reconnecting ({type(e).__name__}); Auto-Pilot stays on the last live prices")
+            feed_failures += 1
+            if was_live and feed_failures < 4:
+                bot.feed_source = FEED_LIVE
+                await asyncio.sleep(min(2.0 * feed_failures, 8.0))
+                continue
+            bot.feed_source = FEED_SIM
+            bot.event("feed", "PumpPortal still unavailable -> OFFLINE SIM FEED")
+            await run_sim_feed(duration=8.0)
+            feed_failures = 0
 
 
 # ============================================================ RPC price polling
@@ -919,7 +955,11 @@ async def rpc_poll_loop() -> None:
                 if curve:
                     bot.watch[bot.active_mint] = {"curve": curve, "until": now + 120, "kind": "view"}
             items = [(m, w["curve"]) for m, w in bot.watch.items() if w.get("curve")]
-            items.sort(key=lambda mc: (mc[0] not in held, mc[0] != bot.active_mint))
+            def _poll_rank(mc):
+                mint = mc[0]
+                verdict = ((bot.tokens.get(mint) or {}).get("row") or {}).get("verdict")
+                return (mint not in held, verdict not in ("PASSED", "WAITING"), mint != bot.active_mint)
+            items.sort(key=_poll_rank)
             items = items[:100]
         if not items:
             continue
@@ -1055,11 +1095,15 @@ async def maintenance_loop() -> None:
     while True:
         await asyncio.sleep(1.0)
         async with bot.lock:
+            for tr in bot.paper.tick():
+                bot.on_closed(tr, None)
+            bot.paper.record_equity()
             for sess in bot.wallets.values():
                 for tr in sess.paper.tick():
                     bot.on_closed(tr, sess)
                 sess.paper.record_equity()
             bot.expire_waiting()
+            persist_paper()
 
 
 async def broadcast_loop() -> None:
@@ -1087,11 +1131,23 @@ async def _burner_sol() -> float:
     return int(r["value"]) / LAMPORTS
 
 
+PERSIST_OK = True
+
+
 def persist_auto() -> None:
+    global PERSIST_OK
     try:
-        save_state(auto.persist_payload())
+        payload = auto.persist_payload()
+        payload["paper_state"] = bot.paper.export_state()
+        save_state(payload)
+        PERSIST_OK = True
     except Exception as e:
-        log.debug("auto persist failed %s", type(e).__name__)
+        PERSIST_OK = False
+        log.warning("auto persist failed: %s", type(e).__name__)
+
+
+def persist_paper() -> None:
+    persist_auto()
 
 
 async def _simulate_and_send(signed: bytes) -> str:
@@ -1303,7 +1359,7 @@ async def auto_engine_loop() -> None:
             # Confirmation / momentum scan over current PASSED tokens.
             candidates = []
             async with bot.lock:
-                for mint in list(bot.order)[:40]:
+                for mint in list(bot.order)[:120]:
                     info = bot.tokens.get(mint)
                     if not info:
                         continue
@@ -1316,6 +1372,8 @@ async def auto_engine_loop() -> None:
                     row["sells"] = row.get("sells") or 0
                     row["unique_buyers"] = row.get("unique_buyers") or 0
                     row["buyer_growth"] = row.get("buyer_growth") or 0
+                    row["price_hist"] = [p[1] for p in (info.get("hist") or [])[-8:]]
+                    auto.tokens_seen += 1
                     price = float(info.get("price_sol") or 0)
                     mcap = float(info.get("mcap_sol") or 0)
                     if row.get("verdict") == "PASSED" and price > 0:
@@ -1353,7 +1411,21 @@ async def auto_engine_loop() -> None:
 async def lifespan(app: FastAPI):
     bot.event("feed", "ApexPump started (SIM paper trading; Phantom swaps are signed only in Phantom)")
     try:
-        auto.restore(load_state())
+        payload = None
+        last_err = None
+        for _ in range(5):
+            try:
+                payload = load_state()
+                last_err = None
+                break
+            except Exception as e:
+                last_err = e
+                await asyncio.sleep(1.0)
+        if last_err is not None:
+            raise last_err
+        auto.restore(payload)
+        if isinstance(payload, dict):
+            bot.paper.import_state(payload.get("paper_state"))
         if auto.execution_mode == "live":
             await reconcile_auto_positions()
         auto.roll_day()
@@ -1526,6 +1598,10 @@ async def api_health():
         "version": APP_VERSION,
         "feed_source": bot.feed_source,
         "auto_running": bool(auto.running),
+        "desired_running": bool(auto.desired_running),
+        "execution_mode": auto.execution_mode,
+        "sim_trades": int(auto.total_trades),
+        "persist_ok": bool(PERSIST_OK),
         "uptime_s": int(time.time() - SERVER_STARTED),
     }
 

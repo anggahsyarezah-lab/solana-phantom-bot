@@ -245,11 +245,12 @@ class SevenCheckEngine:
         else:
             checks.append(_chk(2, True, f"bonding {bonding:.1f}% in {s.min_bonding_pct:g}-{s.max_bonding_pct:g}%"))
 
-        # 4 Not Mayhem Mode
-        ok = not (t.mayhem and s.reject_mayhem_mode)
-        checks.append(_chk(3, ok, "mayhem mode launch" if t.mayhem else "normal launch"))
-        if not ok:
-            fails.append("mayhem mode")
+        # 4 Mayhem Mode is a risk warning, not an automatic rug. Hard-rejecting it
+        # blocked nearly every live pump.fun launch and left SIM with zero entries.
+        if t.mayhem and s.reject_mayhem_mode:
+            checks.append(_chk(3, True, "mayhem mode launch - score penalty", state="warn"))
+        else:
+            checks.append(_chk(3, True, "normal launch"))
 
         # 5 Creator / Serial Dev
         dev_prev = int(ctx.get("dev_prev", 0))
