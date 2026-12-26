@@ -72,9 +72,30 @@ BASE_SLIPPAGE_BPS = 400.0
 BASE_PRIORITY_FEE_SOL = 0.00005
 SKIM_PROFIT_SOL = 0.05
 SKIM_FRACTION = 0.30
-SIM_START_SOL = 0.5
+SIM_START_IDR = 83_000_000.0
+USD_IDR_FALLBACK = 16550.0
+SOL_USD_FALLBACK = 150.0
+SIM_IDR_EPOCH = 83_000_000
 SIM_FEE_PCT = 0.01
 SIM_PRIORITY_SOL = 0.0002
+
+
+def sol_to_idr(sol: float, sol_usd: float, usd_idr: float) -> float:
+    return float(sol) * max(0.0, float(sol_usd)) * max(0.0, float(usd_idr))
+
+
+def idr_to_sol(idr: float, sol_usd: float, usd_idr: float) -> float:
+    rate = max(0.0, float(sol_usd)) * max(0.0, float(usd_idr))
+    if rate <= 0:
+        return 0.0
+    return float(idr) / rate
+
+
+def sim_start_sol(sol_usd: float = SOL_USD_FALLBACK, usd_idr: float = USD_IDR_FALLBACK) -> float:
+    return round(idr_to_sol(SIM_START_IDR, sol_usd or SOL_USD_FALLBACK, usd_idr or USD_IDR_FALLBACK), 6)
+
+
+SIM_START_SOL = sim_start_sol()
 
 
 def sim_slippage_pct(nonce: str) -> float:
@@ -170,8 +191,9 @@ def autopilot_sizing(balance: float, size_mult: float = 1.0, aggressive: bool = 
     else:
         reserve = 0.005
     tradable = max(0.0, balance - reserve)
+    buy_cap = 0.25 if tradable < 2.0 else max(0.25, tradable * 0.12)
     buy = tradable * 0.15 * max(0.1, float(size_mult))
-    buy = max(0.005, min(0.25, buy)) if tradable >= 0.005 else 0.0
+    buy = max(0.005, min(buy_cap, buy)) if tradable >= 0.005 else 0.0
     if buy > tradable:
         buy = tradable
     if aggressive:
@@ -184,7 +206,7 @@ def autopilot_sizing(balance: float, size_mult: float = 1.0, aggressive: bool = 
         else:
             max_pos = 5
         buy = tradable * 0.12 * max(0.1, float(size_mult))
-        buy = max(0.005, min(0.25, buy)) if tradable >= 0.005 else 0.0
+        buy = max(0.005, min(buy_cap, buy)) if tradable >= 0.005 else 0.0
         if buy > tradable:
             buy = tradable
     elif tradable < 0.08:
@@ -429,6 +451,7 @@ class AutoTrader:
         self.execution_mode = "sim"
         self.ledgers = {"sim": new_ledger("sim"), "live": new_ledger("live")}
         self.sim_balance = SIM_START_SOL
+        self.sim_idr_epoch = SIM_IDR_EPOCH
         self.fees_paid = 0.0
         self.gross_win = 0.0
         self.gross_loss = 0.0
@@ -539,13 +562,58 @@ class AutoTrader:
         self.desired_running = False
         self.event("ctrl", "Mode diganti ke SIM paper" if mode == "sim" else "Mode diganti ke LIVE. SIM tetap tersimpan terpisah.")
 
-    def reset_sim(self) -> None:
-        self.ledgers["sim"] = new_ledger("sim")
+    def rebase_sim_bankroll(self, start_sol: float) -> bool:
+        if int(self.sim_idr_epoch or 0) == SIM_IDR_EPOCH:
+            return False
+        start = max(0.01, float(start_sol))
+        sim = dict(self.ledgers.get("sim") or new_ledger("sim"))
+        lifetime = {
+            "lifetime_wins": sim.get("lifetime_wins") or 0,
+            "lifetime_losses": sim.get("lifetime_losses") or 0,
+            "lifetime_trades": sim.get("lifetime_trades") or 0,
+        }
+        fresh = new_ledger("sim")
+        fresh.update(lifetime)
+        fresh["balance"] = start
+        fresh["peak_equity"] = start
+        fresh["day_start_balance"] = start
+        self.ledgers["sim"] = fresh
+        if self.execution_mode == "sim":
+            self._load_ledger("sim")
+            self.sim_balance = start
+            self.peak_equity = start
+            self.day_start_balance = start
+        self.sim_idr_epoch = SIM_IDR_EPOCH
+        self.event("ctrl", "Saldo SIM ditop-up ke Rp 83.000.000")
+        return True
+
+    def retarget_untouched_sim(self, start_sol: float) -> bool:
+        if self.execution_mode != "sim" or self.history or self.positions:
+            return False
+        start = max(0.01, float(start_sol))
+        if abs(float(self.sim_balance) - start) < 0.000001:
+            return False
+        self.sim_balance = start
+        self.peak_equity = start
+        self.day_start_balance = start
+        self.ledgers["sim"]["balance"] = start
+        self.ledgers["sim"]["peak_equity"] = start
+        self.ledgers["sim"]["day_start_balance"] = start
+        return True
+
+    def reset_sim(self, start_sol: Optional[float] = None) -> None:
+        start = float(start_sol or SIM_START_SOL)
+        fresh = new_ledger("sim")
+        fresh["balance"] = start
+        fresh["peak_equity"] = start
+        fresh["day_start_balance"] = start
+        self.ledgers["sim"] = fresh
+        self.sim_idr_epoch = SIM_IDR_EPOCH
         if self.execution_mode == "sim":
             self._load_ledger("sim")
             self.running = False
             self.desired_running = False
-        self.event("ctrl", "SIM direset ke 0.500 SOL")
+        self.event("ctrl", "SIM direset ke Rp 83.000.000")
 
     def mark_equity(self) -> None:
         unreal = 0.0
@@ -585,7 +653,8 @@ class AutoTrader:
             buy = min(buy, LIVE_HARD_TRADE_CAP_SOL, max(0.0, self.last_balance * 0.20))
         self.config["min_sol_reserve"] = reserve
         self.config["buy_amount_sol"] = buy
-        self.config["buy_amount_ceiling_sol"] = LIVE_HARD_TRADE_CAP_SOL if self.execution_mode == "live" else 0.25
+        sim_ceiling = max(0.25, float(sized["buy_amount_sol"]))
+        self.config["buy_amount_ceiling_sol"] = LIVE_HARD_TRADE_CAP_SOL if self.execution_mode == "live" else sim_ceiling
         self.config["max_open_positions"] = sized["max_open_positions"]
         start = self.day_start_balance or self.last_balance
         self.config["daily_loss_limit_sol"] = max(0.005, round(start * 0.25, 6))
@@ -683,6 +752,7 @@ class AutoTrader:
             "creator_blocklist": sorted(self.creator_blocklist),
             "learn_buckets": self.learn_buckets,
             "aggression": self.aggression,
+            "sim_idr_epoch": int(self.sim_idr_epoch or 0),
             "ledgers": {
                 "sim": self._ledger_snapshot() if self.execution_mode == "sim" else self.ledgers["sim"],
                 "live": self._ledger_snapshot() if self.execution_mode == "live" else self.ledgers["live"],
@@ -733,6 +803,7 @@ class AutoTrader:
         self.learn_buckets = buckets if isinstance(buckets, dict) else {}
         profile = str(payload.get("aggression") or "aggressive")
         self.aggression = profile if profile in ("aggressive", "balanced") else "aggressive"
+        self.sim_idr_epoch = int(payload.get("sim_idr_epoch") or 0)
         ledgers = payload.get("ledgers")
         if isinstance(ledgers, dict) and isinstance(ledgers.get("sim"), dict) and isinstance(ledgers.get("live"), dict):
             self.ledgers = {"sim": ledgers["sim"], "live": ledgers["live"]}

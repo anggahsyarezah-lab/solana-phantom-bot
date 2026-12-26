@@ -71,7 +71,7 @@
   .toggle button{padding:3px 10px;font-size:10px;letter-spacing:1px;font-weight:700;color:var(--muted)}
   .toggle button.on{background:#fff;color:#000}
   .toggle button.on.ph{background:var(--green);color:#000}
-  .big{font-size:52px;font-weight:800;letter-spacing:-1.5px;line-height:1.05;margin:6px 0 2px}
+  .big{font-size:clamp(28px,8.4vw,46px);font-weight:800;letter-spacing:-1px;line-height:1.05;margin:6px 0 2px}
   .big small{font-size:20px;color:var(--muted);font-weight:600;margin-left:6px;letter-spacing:0}
   .subrow{display:flex;justify-content:space-between;align-items:flex-start;gap:10px;margin-top:6px}
   .subL{font-size:13px}
@@ -258,10 +258,10 @@
       <span class="label">SESSION BALANCE</span>
       <span class="toggle"><button id="tgSim" class="on">SIM</button><button id="tgPh">PHANTOM</button></span>
     </div>
-    <div class="big mono" id="bigBal">$50.00</div>
+    <div class="big mono" id="bigBal">Rp 83.000.000</div>
     <div class="subrow">
       <div class="subL">
-        <div class="pnl mono" id="pnlLine">+$0.00 • 1.00x</div>
+        <div class="pnl mono" id="pnlLine">+Rp 0 • 1.00x</div>
         <div class="status" id="statusLine">• scanning</div>
       </div>
       <div class="subR">
@@ -383,7 +383,7 @@
       <div class="meta" id="readyInsight">Rata-rata menang 0 · rata-rata rugi 0</div>
       <div id="readyCriteria" class="meta">Kriteria LIVE belum terpenuhi.</div>
       <div class="meta" id="readyNote">Hasil SIM setelah fee dan slippage. Ini bukan jaminan profit.</div>
-      <div class="autorow"><button id="resetSim">Reset SIM (0.5 SOL)</button></div>
+      <div class="autorow"><button id="resetSim">Reset SIM (Rp 83.000.000)</button></div>
     </div>
     <div class="autogrid" style="margin-top:8px">
       <div class="box"><span>WIN RATE</span><b class="mono" id="autoWin">0%</b></div>
@@ -407,7 +407,7 @@
     </div>
     <div class="autogrid">
       <div class="box"><span>BURNER WALLET</span><b class="mono" id="autoBurner">—</b></div>
-      <div class="box"><span id="autoSolLabel">SIM SOL</span><b class="mono" id="autoSol">—</b></div>
+      <div class="box"><span id="autoSolLabel">SIM IDR</span><b class="mono" id="autoSol">Rp 83.000.000</b></div>
       <div class="box"><span>REALIZED TODAY</span><b class="mono" id="autoPnl">0.0000 SOL</b></div>
       <div class="box"><span>DAILY LOSS</span><b class="mono" id="autoLoss">0.0000 SOL</b></div>
     </div>
@@ -459,10 +459,10 @@
 <div class="modal" id="summaryModal"><div class="sheet">
   <h2>SESSION SUMMARY <span class="muted" style="font-weight:500;letter-spacing:0">• SIM</span></h2>
   <div class="sgrid">
-    <div class="box"><span>START BALANCE</span><b class="mono" id="smStart">$50.00</b></div>
-    <div class="box"><span>FINAL BALANCE</span><b class="mono" id="smFinal">$50.00</b></div>
+    <div class="box"><span>START BALANCE</span><b class="mono" id="smStart">Rp 83.000.000</b></div>
+    <div class="box"><span>FINAL BALANCE</span><b class="mono" id="smFinal">Rp 83.000.000</b></div>
     <div class="box"><span>MULTIPLIER</span><b class="mono" id="smMult">1.00x</b></div>
-    <div class="box"><span>PNL</span><b class="mono" id="smPnl">+$0.00</b></div>
+    <div class="box"><span>PNL</span><b class="mono" id="smPnl">+Rp 0</b></div>
     <div class="box"><span>ANALYZED</span><b class="mono" id="smAnalyzed">0</b></div>
     <div class="box"><span>REJECTED</span><b class="mono" id="smRejected">0</b></div>
     <div class="box"><span>RUGS BLOCKED</span><b class="mono" id="smRugs">0</b></div>
@@ -515,6 +515,15 @@ const state = { data:null, mode: localStorage.getItem("apx_mode") || "SIM", pinn
 
 const fmtUsd = (v, d=2) => (v<0?"-":"") + "$" + Math.abs(v||0).toLocaleString("en-US",{minimumFractionDigits:d, maximumFractionDigits:d});
 const fmtSigned = (v) => (v>=0?"+":"-") + "$" + Math.abs(v||0).toFixed(2);
+const fmtIdr = (v, compact=false) => {
+  const n = Number(v || 0);
+  const sign = n < 0 ? "-" : "";
+  const abs = Math.abs(n);
+  if (compact && abs >= 1e6) return sign + "Rp " + (abs / 1e6).toLocaleString("id-ID", {minimumFractionDigits: 1, maximumFractionDigits: 1}) + " jt";
+  return sign + "Rp " + Math.round(abs).toLocaleString("id-ID");
+};
+const fmtIdrSigned = (v) => (Number(v || 0) >= 0 ? "+" : "-") + fmtIdr(Math.abs(Number(v || 0))).replace(/^-/, "");
+const solIdr = (d) => Number((d && d.sol_idr) || ((d && d.sol_usd) || 0) * ((d && d.usd_idr) || 16550));
 const fmtMcap = (v) => { v = v||0; if (v>=1e6) return "$"+(v/1e6).toFixed(2)+"M"; if (v>=1e3) return "$"+(v/1e3).toFixed(1)+"K"; return "$"+v.toFixed(0); };
 const short = (a) => a ? a.slice(0,4)+"..."+a.slice(-4) : "";
 const esc = (s) => String(s==null?"":s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -646,15 +655,19 @@ function applyState(d){
   const p = d.paper || {};
   if (state.mode === "SIM"){
     const auto = d.auto || {};
-    const simUsd = (auto.sim_balance != null && d.sol_usd) ? Number(auto.sim_balance) * Number(d.sol_usd) : p.equity_usd;
-    $("bigBal").innerHTML = fmtUsd(simUsd);
-    const pnl = p.total_pnl_usd||0;
-    $("pnlLine").innerHTML = '<span class="'+(pnl>=0?"green":"red")+'">'+fmtSigned(pnl)+' • '+((p.equity_usd||0)/(p.starting_balance_usd||50)).toFixed(2)+'x</span>';
+    const rate = solIdr(d);
+    const startIdr = Number(auto.sim_start_idr || 83000000);
+    let equityIdr = auto.sim_equity_idr != null ? Number(auto.sim_equity_idr) : (Number(auto.sim_balance || 0) * rate);
+    if (!auto.sim_start_idr && Number(auto.sim_balance || 0) < 2) equityIdr = startIdr;
+    $("bigBal").innerHTML = fmtIdr(equityIdr || startIdr);
+    const pnl = equityIdr - startIdr;
+    $("pnlLine").innerHTML = '<span class="'+(pnl>=0?"green":"red")+'">'+fmtIdrSigned(pnl)+' • '+(startIdr ? (equityIdr / startIdr) : 1).toFixed(2)+'x</span>';
   } else {
     const ph = state.phantom;
     if (ph.pubkey){
       $("bigBal").innerHTML = (ph.sol==null ? "…" : ph.sol.toFixed(4)) + '<small>SOL</small>';
-      $("pnlLine").innerHTML = '<span class="green">≈ ' + (ph.usd==null ? "…" : fmtUsd(ph.usd)) + '</span> <span class="muted">• ' + short(ph.pubkey) + '</span>';
+      const idr = (ph.sol != null && solIdr(d)) ? fmtIdr(ph.sol * solIdr(d)) : "…";
+      $("pnlLine").innerHTML = '<span class="green">≈ ' + idr + '</span> <span class="muted">• ' + short(ph.pubkey) + '</span>';
     } else {
       $("bigBal").innerHTML = '—<small>SOL</small>';
       $("pnlLine").innerHTML = '<span class="muted">Connect Phantom untuk melihat saldo asli</span>';
@@ -695,20 +708,30 @@ function applyState(d){
 function renderHud(d){
   const auto = d.auto || {};
   const ready = auto.readiness || {};
-  const solUsd = Number(d.sol_usd || 0);
+  const rate = solIdr(d);
+  const liveMode = (auto.execution_mode || "sim") === "live";
   const reserve = Number(auto.sim_balance || 0);
   const positions = auto.positions || [];
   const activeSol = positions.reduce((s, p) => s + Number(p.entry_sol || 0), 0);
   const equity = reserve + activeSol;
-  if ($("hudEquity")) $("hudEquity").textContent = equity.toFixed(4) + " SOL · " + (solUsd ? fmtUsd(equity * solUsd) : "");
+  const equityIdr = liveMode ? equity * rate : Number(auto.sim_equity_idr != null ? auto.sim_equity_idr : equity * rate);
+  if ($("hudEquity")) $("hudEquity").textContent = liveMode
+    ? (equity.toFixed(4) + " SOL · " + fmtIdr(equityIdr, true))
+    : fmtIdr(equityIdr);
   const denom = Math.max(equity, 0.0001);
   if ($("barActive")) $("barActive").style.width = Math.min(100, activeSol / denom * 100) + "%";
   if ($("barReserve")) $("barReserve").style.width = Math.min(100, reserve / denom * 100) + "%";
   const realized = Number(ready.net_pnl_sol || 0);
   if ($("barRealized")) $("barRealized").style.width = Math.min(100, Math.abs(realized) / denom * 100) + "%";
-  if ($("hudActive")) $("hudActive").textContent = "ACTIVE " + activeSol.toFixed(4) + " SOL · " + positions.length + " posisi";
-  if ($("hudReserve")) $("hudReserve").textContent = "RESERVE " + reserve.toFixed(4) + " SOL";
-  if ($("hudRealized")) $("hudRealized").textContent = "REALIZED " + realized.toFixed(4) + " SOL setelah fee";
+  if ($("hudActive")) $("hudActive").textContent = liveMode
+    ? ("ACTIVE " + activeSol.toFixed(4) + " SOL · " + fmtIdr(activeSol * rate, true) + " · " + positions.length + " posisi")
+    : ("ACTIVE " + fmtIdr(activeSol * rate, true) + " · " + positions.length + " posisi");
+  if ($("hudReserve")) $("hudReserve").textContent = liveMode
+    ? ("RESERVE " + reserve.toFixed(4) + " SOL · " + fmtIdr(reserve * rate, true))
+    : ("RESERVE " + fmtIdr(auto.sim_balance_idr != null ? auto.sim_balance_idr : reserve * rate));
+  if ($("hudRealized")) $("hudRealized").textContent = liveMode
+    ? ("REALIZED " + realized.toFixed(4) + " SOL · " + fmtIdrSigned(realized * rate) + " setelah fee")
+    : ("REALIZED " + fmtIdrSigned(realized * rate) + " setelah fee");
   const focus = d.active || (d.feed || [])[0] || {};
   if ($("radarScore")) $("radarScore").textContent = focus.score != null ? focus.score : "—";
   if ($("radarSym")) $("radarSym").textContent = "$" + (focus.symbol || "—");
@@ -877,17 +900,21 @@ $("btnSummary").onclick = async () => { if (!(await ensureSignedIn())) { toast("
 async function openSummary(stopped){
   const r = stopped ? await post("/api/stop") : await api("/api/summary");
   const s = r.data || {};
-  $("smStart").textContent = fmtUsd(s.start_balance_usd);
-  $("smFinal").textContent = fmtUsd(s.final_balance_usd);
-  $("smMult").textContent = (s.multiplier||0).toFixed(2) + "x";
-  $("smMult").className = "mono " + ((s.multiplier||0) >= 1 ? "green" : "red");
-  $("smPnl").textContent = fmtSigned(s.pnl_usd||0);
+  const fx = Number((state.data && state.data.usd_idr) || 16550);
+  const auto = (state.data && state.data.auto) || {};
+  const startIdr = Number(auto.sim_start_idr || ((s.start_balance_usd || 0) * fx) || 83000000);
+  const finalIdr = Number(auto.sim_equity_idr || ((s.final_balance_usd || 0) * fx) || startIdr);
+  $("smStart").textContent = fmtIdr(startIdr);
+  $("smFinal").textContent = fmtIdr(finalIdr);
+  $("smMult").textContent = (startIdr ? finalIdr / startIdr : 1).toFixed(2) + "x";
+  $("smMult").className = "mono " + (finalIdr >= startIdr ? "green" : "red");
+  $("smPnl").textContent = fmtIdrSigned(finalIdr - startIdr);
   $("smPnl").className = "mono " + ((s.pnl_usd||0) >= 0 ? "green" : "red");
   $("smAnalyzed").textContent = s.analyzed||0; $("smRejected").textContent = s.rejected||0;
   $("smRugs").textContent = s.rugs_blocked||0; $("smTrades").textContent = s.trades||0;
   const tl = s.closed_trades || [];
-  $("smTradesList").innerHTML = tl.length ? tl.map(t => '<div class="trow"><span>$'+esc(t.symbol)+' <span class="muted">'+esc(t.reason)+'</span></span><span class="mono '+(t.pnl_usd>=0?"green":"red")+'">'+fmtSigned(t.pnl_usd)+' ('+(t.pnl_pct>=0?"+":"")+t.pnl_pct.toFixed(1)+'%)</span></div>').join("")
-      + (s.open_positions||[]).map(t => '<div class="trow"><span>$'+esc(t.symbol)+' <span class="muted">open</span></span><span class="mono '+(t.pnl_usd>=0?"green":"red")+'">'+fmtSigned(t.pnl_usd)+'</span></div>').join("")
+  $("smTradesList").innerHTML = tl.length ? tl.map(t => '<div class="trow"><span>$'+esc(t.symbol)+' <span class="muted">'+esc(t.reason)+'</span></span><span class="mono '+(t.pnl_usd>=0?"green":"red")+'">'+fmtIdrSigned((t.pnl_usd||0) * fx)+' ('+(t.pnl_pct>=0?"+":"")+t.pnl_pct.toFixed(1)+'%)</span></div>').join("")
+      + (s.open_positions||[]).map(t => '<div class="trow"><span>$'+esc(t.symbol)+' <span class="muted">open</span></span><span class="mono '+(t.pnl_usd>=0?"green":"red")+'">'+fmtIdrSigned((t.pnl_usd||0) * fx)+'</span></div>').join("")
     : '<div class="empty">Belum ada trade SIM.</div>';
   const ph = (s.phantom_log||[]);
   $("smPhWrap").style.display = ph.length ? "" : "none";
@@ -897,7 +924,7 @@ async function openSummary(stopped){
 }
 $("smClose").onclick = () => $("summaryModal").classList.remove("show");
 $("smStop").onclick = async () => { if (!(await ensureSignedIn())) return; openSummary(true); };
-$("smReset").onclick = async () => { if (!(await ensureSignedIn())) return; await post("/api/reset"); $("summaryModal").classList.remove("show"); toast("New session started ($50 SIM)"); poll2(); };
+$("smReset").onclick = async () => { if (!(await ensureSignedIn())) return; await post("/api/reset"); $("summaryModal").classList.remove("show"); toast("Sesi baru dimulai (SIM Rp 83.000.000)"); poll2(); };
 $("summaryModal").addEventListener("click", (e) => { if (e.target === $("summaryModal")) $("summaryModal").classList.remove("show"); });
 
 // ---------------------------------------------------------------- settings
@@ -1232,7 +1259,10 @@ async function loadAuto(){
   if (!state.phantom.pubkey){
     if (!health.ok || !health.data || !health.data.auto_running) $("autoStatus").textContent = "SIGN IN";
     const pub = await api("/api/state");
-    const ready = (((pub.data || {}).auto) || {}).readiness || {};
+    const pubAuto = ((pub.data || {}).auto) || {};
+    const ready = pubAuto.readiness || {};
+    if ($("autoSol") && pubAuto.sim_equity_idr != null) $("autoSol").textContent = fmtIdr(pubAuto.sim_equity_idr);
+    if ($("autoSolLabel")) $("autoSolLabel").textContent = "SIM IDR";
     if (ready.label) $("readyBadge").textContent = ready.label;
     $("readyMeta").textContent = "SIM trades " + (ready.trades || 0) + " · win rate " + (ready.win_rate || 0) + "% · profit factor " + (ready.profit_factor || 0) + " · max DD " + (ready.max_drawdown_pct || 0) + "% · net " + Number(ready.net_pnl_sol || 0).toFixed(4) + " SOL · fee impact " + Number(ready.fee_impact_sol || 0).toFixed(4) + " SOL";
     $("readyInsight").textContent = "Win rate " + (ready.win_rate || 0) + "% · profit factor " + (ready.profit_factor || 0) + " · max DD " + (ready.max_drawdown_pct || 0) + "% · rata-rata menang " + Number(ready.avg_win_sol || 0).toFixed(4) + " SOL · rata-rata rugi " + Number(ready.avg_loss_sol || 0).toFixed(4) + " SOL";
@@ -1281,8 +1311,10 @@ async function loadAuto(){
   $("autoUnreal").textContent = unreal.toFixed(4) + " SOL";
   $("autoBurner").textContent = d.burner_pubkey ? short(d.burner_pubkey) : "needs secrets";
   $("autoBurner").title = d.burner_pubkey || "";
-  $("autoSol").textContent = d.sol_balance==null ? "—" : Number(d.sol_balance).toFixed(4);
-  $("autoSolLabel").textContent = mode === "sim" ? "SIM SOL" : "BURNER SOL";
+  $("autoSol").textContent = mode === "sim"
+    ? fmtIdr(d.sim_balance_idr != null ? d.sim_balance_idr : (Number(d.sol_balance || 0) * solIdr(state.data || {})))
+    : ((d.sol_balance==null ? "—" : Number(d.sol_balance).toFixed(4) + " SOL · " + fmtIdr(Number(d.sol_balance) * solIdr(state.data || {}), true)));
+  $("autoSolLabel").textContent = mode === "sim" ? "SIM IDR" : "BURNER SOL";
   $("autoPnl").textContent = Number(d.realized_today_sol||0).toFixed(4) + " SOL";
   $("autoLoss").textContent = Number(d.daily_loss_sol||0).toFixed(4) + " SOL";
   const c = d.config || {};
@@ -1321,7 +1353,7 @@ $("modeLive").onclick = async () => {
   toast(r.ok ? "LIVE mode ready. Tap Start Auto-Pilot." : ((r.data&&r.data.error)||"live switch failed"));
   loadAuto();
 };
-$("resetSim").onclick = async () => { if (!confirm("Reset SIM balance to 0.5 SOL and clear SIM trades?")) return; const r = await post("/api/auto/sim/reset", {}); toast(r.ok ? "SIM reset" : "reset failed"); loadAuto(); };
+$("resetSim").onclick = async () => { if (!confirm("Reset saldo SIM ke Rp 83.000.000 dan hapus trade SIM?")) return; const r = await post("/api/auto/sim/reset", {}); toast(r.ok ? "SIM reset" : "reset failed"); loadAuto(); };
 $("autoStop").onclick = async () => { const r = await post("/api/auto/stop"); toast(r.ok ? "AUTO BOT paused" : "stop failed"); loadAuto(); };
 $("autoPanic").onclick = async () => { if (!confirm("EMERGENCY SELL ALL and fallback to SIM?")) return; const r = await post("/api/auto/panic", { fallback_sim: true }); toast(r.ok ? "Emergency flatten sent" : "panic failed"); loadAuto(); };
 $("autoWithdraw").onclick = async () => { if (!confirm("Withdraw burner SOL to your main Phantom wallet?")) return; const r = await post("/api/auto/withdraw", {}); toast(r.ok ? "Withdraw sent" : ((r.data&&r.data.error)||"withdraw failed")); loadAuto(); };

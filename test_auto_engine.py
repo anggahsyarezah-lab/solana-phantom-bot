@@ -209,7 +209,8 @@ class AutoEngineTest(unittest.TestCase):
         self.assertTrue(restored.desired_running)
         self.assertEqual(restored.execution_mode, "sim")
         self.assertIn("MintRestart11111111111111111111111111", restored.positions)
-        self.assertLess(restored.sim_balance, 0.5)
+        self.assertAlmostEqual(restored.sim_balance, bot.sim_balance, places=6)
+        self.assertGreater(restored.sim_balance, 1.0)
         can_resume = restored.desired_running and restored.execution_mode == "sim"
         self.assertTrue(can_resume)
         restored.running = can_resume
@@ -457,6 +458,27 @@ class AutoEngineTest(unittest.TestCase):
         self.assertEqual(bot.entry_ready("MintWash", row, 1.0, 30), "few buyers")
         self.assertEqual(net_edge_block({"v_sol": 3, "score": 90}, 3, 0.02, 4.0, 0.0001), "edge below round-trip cost")
         self.assertIsNone(net_edge_block({"v_sol": 30, "score": 90}, 40, 0.02, 4.0, 0.0001))
+
+    def test_sim_bankroll_is_83_juta_and_migrates_once(self) -> None:
+        from auto_trader import SIM_START_IDR, idr_to_sol, sim_start_sol, sol_to_idr
+        start = sim_start_sol(150.0, 16550.0)
+        self.assertAlmostEqual(sol_to_idr(start, 150.0, 16550.0), SIM_START_IDR, delta=2.0)
+        self.assertGreater(idr_to_sol(SIM_START_IDR, 150.0, 16550.0), 30.0)
+        bot = AutoTrader()
+        bot.sim_idr_epoch = 0
+        bot.ledgers["sim"]["balance"] = 0.42
+        bot.sim_balance = 0.42
+        self.assertTrue(bot.rebase_sim_bankroll(start))
+        self.assertAlmostEqual(bot.sim_balance, start, places=4)
+        bot.sim_balance = start - 0.2
+        bot.ledgers["sim"]["balance"] = bot.sim_balance
+        self.assertFalse(bot.rebase_sim_bankroll(start))
+        self.assertAlmostEqual(bot.sim_balance, start - 0.2, places=4)
+        sized = autopilot_sizing(start, aggressive=True)
+        self.assertGreater(sized["buy_amount_sol"], 0.25)
+        live = sim_start_sol(59.8, 18430.88)
+        self.assertTrue(bot.retarget_untouched_sim(live))
+        self.assertAlmostEqual(sol_to_idr(bot.sim_balance, 59.8, 18430.88), SIM_START_IDR, delta=5.0)
 
     def test_health_preflight_hides_wallet_secrets(self) -> None:
         import asyncio

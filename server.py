@@ -3,7 +3,7 @@ ApexPump - Solana Phantom Mobile PWA backend (FastAPI + WebSocket).
 
 Modes
 -----
-* SIM      : paper trading on a virtual $50 balance (default). No wallet involved.
+* SIM      : paper trading on a virtual Rp 83.000.000 balance (default). No wallet involved.
 * PHANTOM  : NON-CUSTODIAL. The server only *builds unsigned* swap transactions
              (PumpPortal Local Trade API, Jupiter fallback). The transaction is
              signed and sent ONLY inside the user's Phantom wallet after the user
@@ -79,6 +79,10 @@ from auto_trader import (
     sign_unsigned_tx,
     skim_amount,
     readiness_score,
+    SIM_START_IDR,
+    USD_IDR_FALLBACK,
+    sim_start_sol,
+    sol_to_idr,
 )
 from paper_trader import PaperSettings, PaperTrader
 
@@ -352,6 +356,8 @@ class Bot:
         self.trade_stream = "off"
         self.sol_usd = SOL_PRICE_FALLBACK
         self.sol_usd_source = "fallback"
+        self.usd_idr = USD_IDR_FALLBACK
+        self.usd_idr_source = "fallback"
         self.tokens: Dict[str, Dict[str, Any]] = {}
         self.order: deque = deque(maxlen=400)
         self.watch: Dict[str, Dict[str, Any]] = {}
@@ -713,6 +719,9 @@ class Bot:
             "trade_stream": self.trade_stream,
             "sol_usd": round(self.sol_usd, 4),
             "sol_usd_source": self.sol_usd_source,
+            "usd_idr": round(self.usd_idr, 2),
+            "usd_idr_source": self.usd_idr_source,
+            "sol_idr": round(self.sol_usd * self.usd_idr, 2),
             "authenticated": bool(sess),
             "wallet": pubkey if sess else None,
             "session": {
@@ -725,7 +734,10 @@ class Bot:
                 "running": bool(auto.running),
                 "desired_running": bool(auto.desired_running),
                 "execution_mode": auto.execution_mode,
-                "sim_balance": round(auto.sim_balance, 6),
+                "sim_balance": round(auto.sim_balance if auto.execution_mode == "sim" else float((auto.ledgers.get("sim") or {}).get("balance") or 0), 6),
+                "sim_balance_idr": round(sol_to_idr(auto.sim_balance if auto.execution_mode == "sim" else float((auto.ledgers.get("sim") or {}).get("balance") or 0), self.sol_usd, self.usd_idr), 0),
+                "sim_start_idr": SIM_START_IDR,
+                "sim_equity_idr": round(sol_to_idr(_sim_equity_sol(), self.sol_usd, self.usd_idr), 0),
                 "sim_trades": int(auto.sim_trade_count()),
                 "open_positions": len(auto.positions),
                 "positions": [{
@@ -787,6 +799,20 @@ class Bot:
                 self.clients.discard(ws)
 
 
+def _sim_equity_sol() -> float:
+    if auto.execution_mode == "sim":
+        cash = float(auto.sim_balance)
+        positions = auto.positions
+    else:
+        led = auto.ledgers.get("sim") or {}
+        cash = float(led.get("balance") or 0)
+        positions = led.get("positions") or {}
+    locked = 0.0
+    for pos in positions.values():
+        locked += float(pos.get("entry_sol") or 0) * (1.0 + float(pos.get("pnl_pct") or 0) / 100.0)
+    return cash + locked
+
+
 bot = Bot()
 auto = AutoTrader()
 
@@ -804,13 +830,28 @@ async def sol_price_loop() -> None:
             try:
                 d = await asyncio.to_thread(_http_json, url, None, 6.0)
                 px = parse(d)
-                if px > 0:
+                if 5.0 <= px <= 2000.0:
                     bot.sol_usd = px
                     bot.sol_usd_source = url.split("/")[2]
                     ok = True
                     break
             except Exception:
                 continue
+        for url, parse in (
+            ("https://open.er-api.com/v6/latest/USD", lambda d: float((d.get("rates") or {}).get("IDR") or 0)),
+            ("https://api.frankfurter.app/latest?from=USD&to=IDR", lambda d: float((d.get("rates") or {}).get("IDR") or 0)),
+        ):
+            try:
+                d = await asyncio.to_thread(_http_json, url, None, 6.0)
+                fx = parse(d)
+                if 10000 <= fx <= 25000:
+                    bot.usd_idr = fx
+                    bot.usd_idr_source = url.split("/")[2]
+                    break
+            except Exception:
+                continue
+        if auto.execution_mode == "sim" and not auto.history and not auto.positions:
+            auto.retarget_untouched_sim(sim_start_sol(bot.sol_usd, bot.usd_idr))
         await asyncio.sleep(120 if ok else 30)
 
 
@@ -1579,6 +1620,29 @@ async def lifespan(app: FastAPI):
         if last_err is not None:
             raise last_err
         auto.restore(payload)
+        for url, parse in (
+            ("https://api.coinbase.com/v2/prices/SOL-USD/spot", lambda d: float(d["data"]["amount"])),
+            ("https://api.coingecko.com/api/v3/simple/price?ids=solana&vs_currencies=usd", lambda d: float(d["solana"]["usd"])),
+            ("https://api.binance.com/api/v3/ticker/price?symbol=SOLUSDT", lambda d: float(d["price"])),
+        ):
+            try:
+                px = parse(await asyncio.to_thread(_http_json, url, None, 4.0))
+                if 5.0 <= px <= 2000.0:
+                    bot.sol_usd = px
+                    bot.sol_usd_source = url.split("/")[2]
+                    break
+            except Exception:
+                continue
+        try:
+            fx = await asyncio.to_thread(_http_json, "https://open.er-api.com/v6/latest/USD", None, 4.0)
+            rate = float((fx.get("rates") or {}).get("IDR") or 0)
+            if 10000 <= rate <= 25000:
+                bot.usd_idr = rate
+                bot.usd_idr_source = "open.er-api.com"
+        except Exception:
+            pass
+        if auto.rebase_sim_bankroll(sim_start_sol(bot.sol_usd, bot.usd_idr)):
+            auto.event("ctrl", "SIM sekarang memakai saldo Rp 83.000.000")
         if isinstance(payload, dict):
             bot.paper.import_state(payload.get("paper_state"))
             bot.filters.import_stats(payload.get("filter_stats"))
@@ -1829,6 +1893,8 @@ async def api_health():
         "desired_running": bool(auto.desired_running),
         "execution_mode": auto.execution_mode,
         "sim_trades": int(auto.sim_trade_count()),
+        "sim_balance_idr": round(sol_to_idr(_sim_equity_sol(), bot.sol_usd, bot.usd_idr), 0),
+        "sim_currency": "IDR",
         "persist_ok": bool(PERSIST_OK),
         "uptime_s": int(time.time() - SERVER_STARTED),
     }
@@ -2641,9 +2707,9 @@ async def api_auto_sim_reset(request: Request):
         return limited
     if not _csrf_ok(request):
         return JSONResponse({"ok": False, "error": "cross-site request blocked"}, status_code=403)
-    auto.reset_sim()
+    auto.reset_sim(sim_start_sol(bot.sol_usd, bot.usd_idr))
     persist_auto()
-    return {"ok": True, "sim_balance": auto.sim_balance, "execution_mode": auto.execution_mode}
+    return {"ok": True, "sim_balance": auto.sim_balance, "sim_balance_idr": round(sol_to_idr(auto.sim_balance, bot.sol_usd, bot.usd_idr), 0), "execution_mode": auto.execution_mode}
 
 
 @app.post("/api/auto/stop")
