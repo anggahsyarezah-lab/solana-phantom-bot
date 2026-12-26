@@ -1,5 +1,5 @@
 /* ApexPump service worker: HTML is network-first so Phantom picks up new deploys. */
-const CACHE = "apexpump-v4";
+const CACHE = "apexpump-v5";
 const SHELL = ["/manifest.json", "/static/manifest.json", "/static/icon-192.png", "/static/icon-512.png", "/static/solana-web3.iife.min.js"];
 
 self.addEventListener("install", (event) => {

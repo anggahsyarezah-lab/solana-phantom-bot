@@ -750,6 +750,7 @@ class Bot:
                 },
                 "readiness": readiness_score(auto.ledgers["sim"] if auto.execution_mode != "sim" else auto._ledger_snapshot()),
                 "preflight": preflight_status(),
+                "closed_trades": _closed_trades_public(),
             },
             "filters": filters.s.to_dict(),
             "check_names": CHECK_NAMES,
@@ -797,6 +798,26 @@ class Bot:
                 await ws.send_text(msg)
             except Exception:
                 self.clients.discard(ws)
+
+
+def _closed_trades_public() -> List[Dict[str, Any]]:
+    led = auto.ledgers.get("sim") if auto.execution_mode != "sim" else None
+    history = auto.history if auto.execution_mode == "sim" else list((led or {}).get("history") or [])
+    out = []
+    for row in reversed(history):
+        if row.get("side") != "sell":
+            continue
+        pnl_sol = float(row.get("pnl_sol") or 0)
+        out.append({
+            "symbol": row.get("symbol") or "?",
+            "pnl_idr": round(sol_to_idr(pnl_sol, bot.sol_usd, bot.usd_idr), 0),
+            "pnl_pct": round(float(row.get("pnl_pct") or 0), 2),
+            "hold_sec": round(float(row.get("hold_sec") or 0), 1),
+            "reason": row.get("reason") or "",
+        })
+        if len(out) >= 8:
+            break
+    return out
 
 
 def _sim_equity_sol() -> float:

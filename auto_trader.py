@@ -238,6 +238,38 @@ LIVE_HARD_TRADE_CAP_SOL = 0.08
 DUST_TOKEN_AMOUNT = 1.0
 
 
+BE_ARM_PCT = 22.0
+BE_FLOOR_PCT = 7.0
+
+
+def dip_reclaim_ready(prices: List[float], row: Dict[str, Any]) -> bool:
+    clean = [float(x) for x in prices if float(x) > 0]
+    if len(clean) < 5:
+        return False
+    peak_i = max(range(len(clean) - 2), key=lambda i: clean[i])
+    peak = clean[peak_i]
+    after = clean[peak_i + 1:]
+    if len(after) < 2 or peak <= 0:
+        return False
+    low = min(after[:-1])
+    dip = (peak - low) / peak * 100.0
+    if dip < 6.0 or dip > 28.0:
+        return False
+    if not (clean[-1] > clean[-2] and clean[-1] > low):
+        return False
+    reclaim = (clean[-1] - low) / max(peak - low, 1e-12)
+    if reclaim < 0.45:
+        return False
+    unique = int(row.get("unique_buyers") or 0)
+    buys = float(row.get("buys") or 0)
+    sells = float(row.get("sells") or 0)
+    if unique and unique < 3:
+        return False
+    if buys and sells and buys < sells:
+        return False
+    return True
+
+
 def net_edge_block(row: Dict[str, Any], mcap_sol: float, buy_sol: float, slippage_pct: float, priority_fee_sol: float) -> Optional[str]:
     liquidity = float(row.get("v_sol") or row.get("market_cap_sol") or mcap_sol or 0)
     buy_sol = max(0.005, float(buy_sol or 0.02))
@@ -990,6 +1022,9 @@ class AutoTrader:
         hist = [float(x) for x in (row.get("price_hist") or []) if float(x) > 0]
         if (len(prices) < 2 or prices[-1] <= prices[0]) and len(hist) >= 2 and hist[-1] > hist[0]:
             prices = hist[-8:]
+        reclaim = dip_reclaim_ready(prices if len(prices) >= 5 else hist, row)
+        if reclaim:
+            return None
         if self.aggression == "aggressive" and len(prices) < 3:
             return "confirming ticks"
         if len(prices) >= 3 and not (prices[-1] > prices[-2] > prices[-3]):
@@ -1006,7 +1041,7 @@ class AutoTrader:
             "mint": mint, "symbol": symbol, "creator": creator, "entry_sol": entry_sol, "token_amount": token_amount,
             "entry_price": price, "live_price": price, "peak_price": price,
             "pnl_pct": 0.0, "peak_pnl_pct": 0.0, "opened_at": time.time(),
-            "partial_tp_done": False, "second_tp_done": False,
+            "partial_tp_done": False, "second_tp_done": False, "be_armed": False,
             "entry_reason": f"skor lolos, traction {traction_score({'trade_samples': 0}):.0f}, regime {self.regime}",
         }
         self.traded[mint] = time.time()
@@ -1040,6 +1075,10 @@ class AutoTrader:
         stall_after = 90.0 if self.aggression == "aggressive" else 180.0
         if age >= stall_after and float(p.get("peak_pnl_pct") or 0) < 3.0 and pnl <= 0:
             return {"pct": 100.0, "reason": "Stalled Entry"}
+        if peak >= BE_ARM_PCT:
+            p["be_armed"] = True
+        if p.get("be_armed") and pnl <= BE_FLOOR_PCT and pnl < peak:
+            return {"pct": 100.0, "reason": "Break-Even Shield"}
         if (not p.get("partial_tp_done")) and pnl >= float(cfg["partial_tp_pct"]):
             return {"pct": float(cfg["partial_tp_sell_pct"]), "reason": "Partial Take Profit"}
         if p.get("partial_tp_done") and (not p.get("second_tp_done")) and pnl >= float(cfg["partial_tp_pct"]) + 40.0:
@@ -1047,8 +1086,12 @@ class AutoTrader:
         if pnl >= float(cfg["full_tp_pct"]):
             return {"pct": 100.0, "reason": "Full Take Profit"}
         trail = float(cfg.get("trailing_stop_pct") or cfg["trail_drop_pct"])
-        if p.get("partial_tp_done"):
-            trail = min(trail, 10.0 if peak >= 80 else 12.0)
+        if peak >= 80:
+            trail = min(trail, 7.0)
+        elif peak >= 40:
+            trail = min(trail, 9.0)
+        elif peak >= BE_ARM_PCT or p.get("partial_tp_done"):
+            trail = min(trail, 12.0)
         if pnl > 0 and peak > 0:
             peak_price = float(p.get("peak_price") or 0)
             live = float(p.get("live_price") or 0)
@@ -1096,6 +1139,13 @@ class AutoTrader:
             self.recent_outcomes.append(0)
         self.best_trade_pct = max(self.best_trade_pct, pnl_pct)
         self.learn_outcome(p, pnl)
+        self.last_close = {
+            "pnl_sol": pnl,
+            "pnl_pct": pnl_pct,
+            "hold_sec": max(0.0, time.time() - float(p.get("opened_at") or time.time())),
+            "reason": reason,
+            "symbol": p.get("symbol"),
+        }
         if frac >= 0.999:
             self.positions.pop(mint, None)
         else:
@@ -1118,11 +1168,18 @@ class AutoTrader:
             self.event("risk", "Batas rugi harian tercapai. Entri baru berhenti sampai hari berikutnya, posisi terbuka tetap dijaga.")
 
     def record_trade(self, side: str, mint: str, symbol: str, signature: str, sol: float, reason: str = "") -> None:
-        self.history.append({
+        row = {
             "t": time.time(), "side": side, "mint": mint, "symbol": symbol,
             "signature": signature, "sol": sol, "reason": reason,
             "solscan": f"https://solscan.io/tx/{signature}" if signature else "",
-        })
+        }
+        closed = getattr(self, "last_close", None) if side == "sell" else None
+        if isinstance(closed, dict):
+            row["pnl_sol"] = round(float(closed.get("pnl_sol") or 0), 6)
+            row["pnl_pct"] = round(float(closed.get("pnl_pct") or 0), 2)
+            row["hold_sec"] = round(float(closed.get("hold_sec") or 0), 1)
+            row["reason"] = closed.get("reason") or reason
+        self.history.append(row)
         self.history = self.history[-100:]
 
     def conviction_size(self, base: float, row: Dict[str, Any]) -> float:

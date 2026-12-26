@@ -54,10 +54,9 @@
   .pill.sim .dot{background:var(--amber);box-shadow:0 0 8px var(--amber)}
   .pill.off{color:var(--red);border-color:rgba(255,59,92,.35)}
   .pill.off .dot{background:var(--red);box-shadow:none}
-  .modebanner{margin:0 0 10px;padding:10px 12px;border-radius:12px;font-weight:800;letter-spacing:1.4px;text-align:center;font-size:13px}
-  .modebanner.sim{color:#1a1200;background:linear-gradient(90deg,#ffc247,#ffe08a);border:1px solid #ffc247}
-  .modebanner.live{color:#fff;background:linear-gradient(90deg,#ff3b5c,#ff7a18);border:1px solid #ff3b5c;box-shadow:0 0 18px rgba(255,59,92,.35)}
   .preflight div{padding:4px 0;border-bottom:1px solid rgba(61,231,255,.08);font-size:12px}
+  .tradelist .trow{display:grid;grid-template-columns:58px 1fr 52px;gap:6px;align-items:center;padding:6px 0;border-bottom:1px solid rgba(61,231,255,.08);font-size:11px}
+  .tradelist .why{color:var(--muted);font-size:10px}
   .preflight .ok{color:var(--green)} .preflight .bad{color:var(--amber)}
   .wallet{border:1px solid rgba(0,255,136,.6);color:#000;background:var(--green);font-weight:700}
   .wallet.connected{background:rgba(0,255,136,.08);color:var(--green)}
@@ -243,6 +242,7 @@
     <div class="brand"><img src="/static/icon-192.png" alt=""><span>APEXPUMP X-01</span><small>TRADING SYSTEM</small></div>
     <div class="topright">
       <span id="feedPill" class="pill sim"><span class="dot"></span><span id="feedPillTxt">connecting…</span></span>
+      <span class="pill sim" id="modePill">SIM</span>
       <button id="autoTabBtn" class="autobtn">AUTO BOT</button>
       <button id="walletBtn" class="pill wallet">Connect Phantom</button>
       <button id="loginBtn" class="pill wallet" style="display:none">Login dengan Phantom</button>
@@ -250,7 +250,6 @@
   </div>
 
   <div class="meta" id="authError" style="display:none;color:#ff6b81;padding:8px 12px"></div>
-  <div class="modebanner sim" id="modeBanner">SIM (PAPER) — bukan uang asli</div>
 
   <!-- Balance -->
   <section class="bal">
@@ -325,6 +324,10 @@
     <h3>PRE-FLIGHT LIVE CHECKLIST</h3>
     <div id="preflightList" class="preflight meta">Menunggu status server…</div>
   </section>
+  <section class="hud" id="closedTradesCard">
+    <h3>CLOSED TRADES</h3>
+    <div id="closedTradeList" class="tradelist meta">Belum ada trade tertutup.</div>
+  </section>
 
   <!-- Active token chart -->
   <section class="chart">
@@ -366,9 +369,9 @@
   <section class="auto" id="autoPanel">
     <div class="feedhead"><h3>AUTO BOT</h3><span id="autoStatus">PAUSED</span></div>
     <div class="autorow" style="margin-top:8px">
-      <button class="g" id="modeSim">SIM (PAPER)</button>
-      <button id="modeLive">LIVE (REAL SOL)</button>
-      <span class="pill sim" id="autoModeBadge">SIM (PAPER)</span>
+      <button class="g" id="modeSim">SIM</button>
+      <button id="modeLive">LIVE</button>
+      <span class="pill sim" id="autoModeBadge">SIM</span>
       <span class="pill" id="hudModeBig">SIM</span>
       <span class="pill sim" id="autoRegime">NORMAL</span>
       <button class="g" id="aggOn">AGGRESSIVE</button>
@@ -610,15 +613,37 @@ setInterval(poll, 2000);
 // ---------------------------------------------------------------- render
 function paintModeBanner(mode){
   const liveMode = mode === "live";
-  const banner = $("modeBanner");
-  if (banner){
-    banner.className = "modebanner " + (liveMode ? "live" : "sim");
-    banner.textContent = liveMode ? "LIVE (REAL SOL) — uang asli" : "SIM (PAPER) — bukan uang asli";
+  if ($("modePill")) {
+    $("modePill").textContent = liveMode ? "LIVE" : "SIM";
+    $("modePill").className = liveMode ? "pill off" : "pill sim";
   }
   if ($("hudModeBig")) {
-    $("hudModeBig").textContent = liveMode ? "LIVE MONEY" : "SIM PAPER";
+    $("hudModeBig").textContent = liveMode ? "LIVE" : "SIM";
     $("hudModeBig").className = liveMode ? "pill off" : "pill sim";
   }
+}
+function exitLabel(reason){
+  const r = String(reason || "");
+  if (/Partial|Second|Full Take|TP/i.test(r)) return "TP1";
+  if (/Break-Even|BE SHIELD/i.test(r)) return "BE SHIELD";
+  if (/Trail/i.test(r)) return "TRAIL";
+  if (/Emergency|dump|Dev/i.test(r)) return "DEV DUMP";
+  if (/Stop|Fast Cut|Stalled/i.test(r)) return "STOP";
+  return r || "EXIT";
+}
+function paintClosedTrades(d){
+  if (!$("closedTradeList")) return;
+  const rows = (((d || {}).auto) || {}).closed_trades || [];
+  if (!rows.length){
+    $("closedTradeList").textContent = "Belum ada trade tertutup.";
+    return;
+  }
+  $("closedTradeList").innerHTML = rows.slice(0, 8).map(t => {
+    const pnl = Number(t.pnl_idr || 0);
+    const hold = Math.max(0, Math.round(Number(t.hold_sec || 0)));
+    const holdTxt = hold >= 60 ? Math.round(hold / 60) + "m" : hold + "s";
+    return '<div class="trow"><b>$' + esc(t.symbol || "?") + '</b><div><div class="' + (pnl >= 0 ? "green" : "red") + '">' + fmtIdrSigned(pnl) + ' · ' + Number(t.pnl_pct || 0).toFixed(1) + '%</div><div class="why">' + holdTxt + ' · ' + esc(exitLabel(t.reason)) + '</div></div><span class="mono">' + holdTxt + '</span></div>';
+  }).join("");
 }
 function paintPreflight(pre, d){
   if (!$("preflightList")) return;
@@ -691,6 +716,7 @@ function applyState(d){
   paintAutoBtn(!!((d.auto||{}).running), d.feed_source === "RECONNECTING");
   paintModeBanner(((d.auto||{}).execution_mode) || "sim");
   paintPreflight(((d.auto||{}).preflight) || null, d);
+  paintClosedTrades(d);
   const ready = ((d.auto||{}).readiness)||{};
   if ($("telFeed")) $("telFeed").textContent = live ? "LIVE" : (reconnecting ? "Reconnecting" : (d.feed_source || "—"));
   if ($("telPnl")) $("telPnl").textContent = Number(ready.net_pnl_sol || 0).toFixed(4) + " SOL";
@@ -1287,9 +1313,10 @@ async function loadAuto(){
   if ($("aggOn")) $("aggOn").className = aggressive ? "g" : "";
   if ($("aggOff")) $("aggOff").className = aggressive ? "" : "g";
   const mode = d.execution_mode || "sim";
-  $("autoModeBadge").textContent = mode === "live" ? "LIVE (REAL SOL)" : "SIM (PAPER)";
+  $("autoModeBadge").textContent = mode === "live" ? "LIVE" : "SIM";
   $("autoModeBadge").className = mode === "live" ? "pill off" : "pill sim";
   paintModeBanner(mode);
+  paintClosedTrades({auto: d});
   paintPreflight(d.preflight || null, {feed_source: (state.data || {}).feed_source, auto: d});
   $("readyCard").style.display = mode === "sim" ? "" : "none";
   const ready = d.readiness || {};

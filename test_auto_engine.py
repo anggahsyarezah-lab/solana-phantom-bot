@@ -382,6 +382,45 @@ class AutoEngineTest(unittest.TestCase):
         throttled = bot.conviction_size(0.02, {"score": 94, "unique_buyers": 6})
         self.assertLess(throttled, big)
 
+    def test_dip_reclaim_allows_second_wave_entry(self) -> None:
+        from auto_trader import dip_reclaim_ready
+        prices = [1.00, 1.12, 1.28, 1.18, 1.10, 1.16, 1.22]
+        row = {"unique_buyers": 5, "buys": 8, "sells": 3}
+        self.assertTrue(dip_reclaim_ready(prices, row))
+        bot = AutoTrader()
+        bot.aggression = "aggressive"
+        bot.config["min_analyst_score"] = 70
+        bot.config["confirm_sec"] = 0
+        mint = "MintDip1111111111111111111111111111"
+        ready_row = {"verdict": "PASSED", "score": 90, "bonding_pct": 22, "creator": "Dev",
+                     "unique_buyers": 5, "buys": 8, "sells": 3, "trade_samples": 6, "price_hist": prices}
+        for px in prices:
+            bot.note_candidate(mint, ready_row, px, 42)
+        bot.watch[mint]["first"] = time.time() - 10
+        self.assertIsNone(bot.entry_ready(mint, ready_row, prices[-1], 42))
+
+    def test_break_even_shield_arms_after_gain(self) -> None:
+        bot = AutoTrader()
+        mint = "MintBe11111111111111111111111111111"
+        bot.open_position(mint, "BES", 0.02, 1.0, 1)
+        bot.mark_price(mint, 1.24)
+        self.assertIsNone(bot.exit_signal(mint))
+        self.assertTrue(bot.positions[mint]["be_armed"])
+        bot.mark_price(mint, 1.06)
+        self.assertEqual(bot.exit_signal(mint)["reason"], "Break-Even Shield")
+
+    def test_closed_trade_records_pnl_and_hold(self) -> None:
+        bot = AutoTrader()
+        mint = "MintClose11111111111111111111111111"
+        bot.open_position(mint, "CLS", 0.02, 1.0, 1)
+        bot.positions[mint]["opened_at"] = time.time() - 45
+        bot.close_position(mint, 0.024, "Partial Take Profit", 100.0)
+        bot.record_trade("sell", mint, "CLS", "", 0.024, "Partial Take Profit")
+        sell = bot.history[-1]
+        self.assertEqual(sell["side"], "sell")
+        self.assertGreater(sell["pnl_sol"], 0)
+        self.assertGreaterEqual(sell["hold_sec"], 40)
+
     def test_aggressive_entry_rejects_one_tick_fakeout(self) -> None:
         bot = AutoTrader()
         bot.aggression = "aggressive"
