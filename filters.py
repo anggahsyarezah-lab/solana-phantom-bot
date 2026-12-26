@@ -375,6 +375,30 @@ class SevenCheckEngine:
             self.rugs_blocked += 1
         return "rug" if rug else None
 
+    def export_stats(self) -> Dict[str, Any]:
+        return {
+            "scanned": self.scanned,
+            "passed": self.passed,
+            "rejected": self.rejected,
+            "rugs_blocked": self.rugs_blocked,
+            "reasons": dict(self.reasons),
+            "counted": dict(self._counted),
+        }
+
+    def import_stats(self, data: Optional[Dict[str, Any]]) -> None:
+        if not isinstance(data, dict):
+            return
+        self.scanned = int(data.get("scanned") or 0)
+        self.passed = int(data.get("passed") or 0)
+        self.rejected = int(data.get("rejected") or 0)
+        self.rugs_blocked = int(data.get("rugs_blocked") or 0)
+        reasons = data.get("reasons") or {}
+        if isinstance(reasons, dict):
+            self.reasons = defaultdict(int, {str(k): int(v) for k, v in reasons.items()})
+        counted = data.get("counted") or {}
+        if isinstance(counted, dict):
+            self._counted = {str(k): str(v) for k, v in counted.items()}
+
     def stats(self) -> Dict[str, Any]:
         return {
             "analyzed": self.scanned,

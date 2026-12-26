@@ -291,6 +291,34 @@ class AutoEngineTest(unittest.TestCase):
         self.assertTrue(any(not c["ok"] for c in ready["criteria"]))
         self.assertIn("avg_win_sol", ready)
 
+    def test_sim_trade_count_includes_open_buy(self) -> None:
+        bot = AutoTrader()
+        bot.record_trade("buy", "MintBuy", "BUY", "", 0.02, "sim entry")
+        bot.open_position("MintBuy", "BUY", 0.02, 1.0, 1)
+        self.assertGreaterEqual(bot.sim_trade_count(), 1)
+
+    def test_passed_score_74_can_enter(self) -> None:
+        bot = AutoTrader()
+        bot.config["min_analyst_score"] = 74
+        bot.config["confirm_sec"] = 0
+        mint = "MintScore111111111111111111111111111"
+        row = {"verdict": "PASSED", "score": 76, "bonding_pct": 20, "creator": "Dev", "price_hist": [1.0, 1.04]}
+        bot.note_candidate(mint, row, 1.0, 40)
+        bot.watch[mint]["first"] = time.time() - 10
+        bot.note_candidate(mint, row, 1.04, 41)
+        self.assertIsNone(bot.entry_ready(mint, row, 1.04, 41))
+
+    def test_filter_stats_roundtrip(self) -> None:
+        from filters import SevenCheckEngine
+        eng = SevenCheckEngine()
+        eng.scanned = 12
+        eng.rejected = 9
+        eng.rugs_blocked = 4
+        restored = SevenCheckEngine()
+        restored.import_stats(eng.export_stats())
+        self.assertEqual(restored.scanned, 12)
+        self.assertEqual(restored.rugs_blocked, 4)
+
     def test_stop_clears_desired_running(self) -> None:
         bot = AutoTrader()
         bot.desired_running = True

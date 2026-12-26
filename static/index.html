@@ -513,6 +513,7 @@ setInterval(poll, 2000);
 // ---------------------------------------------------------------- render
 function applyState(d){
   state.data = d;
+  try{ localStorage.setItem("apx_public_state", JSON.stringify({feed_source:d.feed_source, session:d.session, paper:d.paper, stats:d.stats, auto:d.auto, saved_at:Date.now()})); }catch(e){}
   const live = d.feed_source === "LIVE PUMP.FUN STREAM";
   const pill = $("feedPill");
   pill.className = "pill " + (live ? "live" : "sim");
@@ -521,7 +522,9 @@ function applyState(d){
 
   const p = d.paper || {};
   if (state.mode === "SIM"){
-    $("bigBal").innerHTML = fmtUsd(p.equity_usd);
+    const auto = d.auto || {};
+    const simUsd = (auto.sim_balance != null && d.sol_usd) ? Number(auto.sim_balance) * Number(d.sol_usd) : p.equity_usd;
+    $("bigBal").innerHTML = fmtUsd(simUsd);
     const pnl = p.total_pnl_usd||0;
     $("pnlLine").innerHTML = '<span class="'+(pnl>=0?"green":"red")+'">'+fmtSigned(pnl)+' • '+((p.equity_usd||0)/(p.starting_balance_usd||50)).toFixed(2)+'x</span>';
   } else {
@@ -696,8 +699,8 @@ $("tgSim").onclick = () => setMode("SIM");
 $("tgPh").onclick = () => setMode("PHANTOM");
 
 // ---------------------------------------------------------------- session controls
-$("btnStart").onclick = async () => { if (!(await ensureSignedIn())) { toast("Connect Phantom dulu untuk mulai sesi"); return; } await post("/api/start"); toast("Session started"); poll2(); };
-$("btnPause").onclick = async () => { if (!(await ensureSignedIn())) { toast("Connect Phantom dulu"); return; } await post("/api/pause"); toast("Session paused"); poll2(); };
+$("btnStart").onclick = async () => { await post("/api/start"); toast("Session started"); poll2(); };
+$("btnPause").onclick = async () => { await post("/api/pause"); toast("Session paused"); poll2(); };
 async function poll2(){ try{ const r = await api("/api/state"); if (r.ok) applyState(r.data); }catch(e){} }
 $("btnSummary").onclick = async () => { if (!(await ensureSignedIn())) { toast("Connect Phantom dulu untuk melihat summary"); return; } openSummary(false); };
 
@@ -1166,6 +1169,7 @@ window.addEventListener("pageshow", () => { loadAuto(); });
 // ---------------------------------------------------------------- boot
 setMode(state.mode);
 connectWs();
+try{ const cached = JSON.parse(localStorage.getItem("apx_public_state") || "null"); if (cached && cached.paper) applyState(cached); }catch(e){}
 poll2();
 if ("serviceWorker" in navigator){
   window.addEventListener("load", () => navigator.serviceWorker.register("/sw.js").catch(() => {}));

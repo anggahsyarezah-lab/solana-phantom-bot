@@ -52,12 +52,12 @@ DEFAULT_AUTO_CONFIG = {
 
 REGIME_PARAMS = {
     "NORMAL": {
-        "min_analyst_score": 84.0, "partial_tp_pct": 40.0, "partial_tp_sell_pct": 50.0,
+        "min_analyst_score": 74.0, "partial_tp_pct": 40.0, "partial_tp_sell_pct": 50.0,
         "full_tp_pct": 120.0, "trailing_stop_pct": 15.0, "trail_drop_pct": 15.0,
         "stop_loss_pct": 20.0, "max_hold_minutes": 12.0, "max_hold_sec": 720.0, "size_mult": 1.0,
     },
     "MOMENTUM": {
-        "min_analyst_score": 84.0, "partial_tp_pct": 50.0, "partial_tp_sell_pct": 50.0,
+        "min_analyst_score": 74.0, "partial_tp_pct": 50.0, "partial_tp_sell_pct": 50.0,
         "full_tp_pct": 180.0, "trailing_stop_pct": 18.0, "trail_drop_pct": 18.0,
         "stop_loss_pct": 20.0, "max_hold_minutes": 12.0, "max_hold_sec": 720.0, "size_mult": 1.0,
     },
@@ -416,6 +416,10 @@ class AutoTrader:
             self.total_trades = 0
             self.best_trade_pct = 0.0
             self.day_start_balance = 0.0
+
+    def sim_trade_count(self) -> int:
+        buys = sum(1 for h in self.history if h.get("side") == "buy")
+        return max(int(self.total_trades), buys, len(self.positions))
 
     def status_label(self) -> str:
         if self.execution_mode == "live" and not secrets_ready():

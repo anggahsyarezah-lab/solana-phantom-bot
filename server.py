@@ -661,7 +661,9 @@ class Bot:
         stats = filters.stats() if sess else self.filters.stats()
         waiting = sum(1 for i in self.tokens.values() if i["row"]["verdict"] == "WAITING")
         started = sess.session_started if sess else self.session_started
-        running = bool(sess and sess.session_running and sess.paper.running)
+        running = bool(sess and sess.session_running and sess.paper.running) if sess else bool(auto.running or self.paper.running)
+        if not sess and auto.started_at:
+            started = auto.started_at
         events = list(sess.events)[:30] if sess else list(self.events)[:30]
         return {
             "server_time": now,
@@ -685,7 +687,7 @@ class Bot:
                 "desired_running": bool(auto.desired_running),
                 "execution_mode": auto.execution_mode,
                 "sim_balance": round(auto.sim_balance, 6),
-                "sim_trades": int(auto.total_trades),
+                "sim_trades": int(auto.sim_trade_count()),
                 "open_positions": len(auto.positions),
                 "diagnostics": {
                     "tokens_seen": auto.tokens_seen,
@@ -851,10 +853,10 @@ async def live_feed_loop() -> None:
             continue
         url = PUMPPORTAL_WS + (f"?api-key={PUMPPORTAL_API_KEY}" if PUMPPORTAL_API_KEY else "")
         try:
-            async with websockets.connect(url, open_timeout=8, ping_interval=20, ping_timeout=20,
+            async with websockets.connect(url, open_timeout=15, ping_interval=25, ping_timeout=90,
                                           close_timeout=3, max_size=2 ** 22) as ws:
                 await ws.send(json.dumps({"method": "subscribeNewToken"}))
-                first = await asyncio.wait_for(ws.recv(), timeout=10)
+                first = await asyncio.wait_for(ws.recv(), timeout=20)
                 bot.live_connected = True
                 bot.feed_source = FEED_LIVE
                 bot.feed_detail = "PumpPortal websocket connected (real pump.fun launches)"
@@ -918,14 +920,12 @@ async def live_feed_loop() -> None:
             bot.feed_detail = f"PumpPortal reconnecting ({type(e).__name__})"
             bot.event("feed", f"PumpPortal reconnecting ({type(e).__name__}); Auto-Pilot stays on the last live prices")
             feed_failures += 1
-            if was_live and feed_failures < 4:
-                bot.feed_source = FEED_LIVE
-                await asyncio.sleep(min(2.0 * feed_failures, 8.0))
-                continue
-            bot.feed_source = FEED_SIM
-            bot.event("feed", "PumpPortal still unavailable -> OFFLINE SIM FEED")
-            await run_sim_feed(duration=8.0)
-            feed_failures = 0
+            # Keep retrying the live stream. Do not park on the offline fake feed.
+            bot.feed_source = FEED_LIVE if was_live or feed_failures < 8 else FEED_SIM
+            await asyncio.sleep(min(2.0 * feed_failures, 20.0))
+            if feed_failures >= 8:
+                bot.event("feed", "PumpPortal masih terputus, mencoba sambung ulang")
+                feed_failures = 4
 
 
 # ============================================================ RPC price polling
@@ -1146,6 +1146,9 @@ def persist_auto() -> None:
     try:
         payload = auto.persist_payload()
         payload["paper_state"] = bot.paper.export_state()
+        payload["filter_stats"] = bot.filters.export_stats()
+        payload["session_started"] = bot.session_started
+        payload["session_running"] = bot.session_running
         save_state(payload)
         PERSIST_OK = True
     except Exception as e:
@@ -1435,6 +1438,11 @@ async def lifespan(app: FastAPI):
         auto.restore(payload)
         if isinstance(payload, dict):
             bot.paper.import_state(payload.get("paper_state"))
+            bot.filters.import_stats(payload.get("filter_stats"))
+            if payload.get("session_started"):
+                bot.session_started = float(payload.get("session_started") or bot.session_started)
+            if "session_running" in payload:
+                bot.session_running = bool(payload.get("session_running"))
         if auto.execution_mode == "live":
             await reconcile_auto_positions()
         auto.roll_day()
@@ -1630,7 +1638,7 @@ async def api_health():
         "auto_running": bool(auto.running),
         "desired_running": bool(auto.desired_running),
         "execution_mode": auto.execution_mode,
-        "sim_trades": int(auto.total_trades),
+        "sim_trades": int(auto.sim_trade_count()),
         "persist_ok": bool(PERSIST_OK),
         "uptime_s": int(time.time() - SERVER_STARTED),
     }
@@ -1719,7 +1727,16 @@ async def api_auth_logout(request: Request):
 async def api_start(request: Request):
     wallet = _require_wallet(request)
     if not wallet:
-        return _unauthorized()
+        limited = _check_rate(request, "ctrl", 12, 8)
+        if limited:
+            return limited
+        bot.paper.running = True
+        bot.session_running = True
+        if not bot.session_started:
+            bot.session_started = time.time()
+        bot.event("ctrl", "SIM monitor STARTED")
+        persist_auto()
+        return {"ok": True, "running": True, "mode": "sim"}
     limited = _check_rate(request, "ctrl", 30, 20)
     if limited:
         return limited
@@ -1734,7 +1751,14 @@ async def api_start(request: Request):
 async def api_pause(request: Request):
     wallet = _require_wallet(request)
     if not wallet:
-        return _unauthorized()
+        limited = _check_rate(request, "ctrl", 12, 8)
+        if limited:
+            return limited
+        bot.paper.running = False
+        bot.session_running = False
+        bot.event("ctrl", "SIM monitor PAUSED")
+        persist_auto()
+        return {"ok": True, "running": False, "mode": "sim"}
     limited = _check_rate(request, "ctrl", 30, 20)
     if limited:
         return limited
