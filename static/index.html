@@ -562,7 +562,7 @@ function applyState(d){
   }
   const running = d.session && d.session.running;
   let st = running ? "• scanning" : "• paused";
-  if (p.halted_reason) st = "• halted: " + p.halted_reason;
+  if (p.halted_reason && !((d.auto||{}).running)) st = "• halted: " + p.halted_reason;
   const openPos = (p.positions||[]);
   if (running && openPos.length) st = "• holding " + openPos.map(x => "$"+x.symbol).slice(0,2).join(", ");
   if ((d.stats||{}).waiting) st += " • watching " + d.stats.waiting;

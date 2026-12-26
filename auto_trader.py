@@ -102,6 +102,9 @@ def new_ledger(mode: str) -> Dict[str, Any]:
         "wins": 0,
         "losses": 0,
         "total_trades": 0,
+        "lifetime_wins": 0,
+        "lifetime_losses": 0,
+        "lifetime_trades": 0,
         "best_trade_pct": 0.0,
         "realized_pnl": 0.0,
         "fees_paid": 0.0,
@@ -117,8 +120,8 @@ def new_ledger(mode: str) -> Dict[str, Any]:
 
 
 def readiness_score(ledger: Dict[str, Any]) -> Dict[str, Any]:
-    trades = int(ledger.get("total_trades") or 0)
-    wins = int(ledger.get("wins") or 0)
+    trades = int(ledger.get("lifetime_trades") or ledger.get("total_trades") or 0)
+    wins = int(ledger.get("lifetime_wins") or ledger.get("wins") or 0)
     win_rate = (wins / trades * 100.0) if trades else 0.0
     gross_win = float(ledger.get("gross_win") or 0)
     gross_loss = float(ledger.get("gross_loss") or 0)
@@ -145,7 +148,7 @@ def readiness_score(ledger: Dict[str, Any]) -> Dict[str, Any]:
         "net_pnl_sol": round(net, 6),
         "fee_impact_sol": round(fees, 6),
         "avg_win_sol": round(gross_win / wins, 6) if wins else 0.0,
-        "avg_loss_sol": round(gross_loss / max(trades - wins, 0), 6) if trades > wins else 0.0,
+        "avg_loss_sol": round(gross_loss / max(int(ledger.get("lifetime_losses") or (trades - wins)), 1), 6) if gross_loss else 0.0,
         "label": label,
         "note": "Hasil SIM setelah fee dan slippage. Ini bukan jaminan profit.",
         "criteria": [
@@ -383,6 +386,9 @@ class AutoTrader:
         self.wins = 0
         self.losses = 0
         self.total_trades = 0
+        self.lifetime_wins = 0
+        self.lifetime_losses = 0
+        self.lifetime_trades = 0
         self.best_trade_pct = 0.0
         self.consecutive_losses = 0
         self.pause_until = 0.0
@@ -456,6 +462,9 @@ class AutoTrader:
             "wins": self.wins,
             "losses": self.losses,
             "total_trades": self.total_trades,
+            "lifetime_wins": self.lifetime_wins,
+            "lifetime_losses": self.lifetime_losses,
+            "lifetime_trades": self.lifetime_trades,
             "best_trade_pct": self.best_trade_pct,
             "realized_pnl": self.realized_pnl,
             "fees_paid": self.fees_paid,
@@ -480,6 +489,13 @@ class AutoTrader:
         self.wins = int(led.get("wins") or 0)
         self.losses = int(led.get("losses") or 0)
         self.total_trades = int(led.get("total_trades") or 0)
+        self.lifetime_wins = int(led.get("lifetime_wins") or self.wins)
+        self.lifetime_losses = int(led.get("lifetime_losses") or self.losses)
+        self.lifetime_trades = int(led.get("lifetime_trades") or self.total_trades)
+        if self.lifetime_trades == 0:
+            sells = sum(1 for h in (led.get("history") or []) if h.get("side") == "sell")
+            if sells:
+                self.lifetime_trades = sells
         self.best_trade_pct = float(led.get("best_trade_pct") or 0)
         self.realized_pnl = float(led.get("realized_pnl") or 0)
         self.fees_paid = float(led.get("fees_paid") or 0)
@@ -941,6 +957,7 @@ class AutoTrader:
         self.realized_today_sol += pnl
         pnl_pct = (pnl / cost * 100.0) if cost else 0.0
         self.total_trades += 1
+        self.lifetime_trades += 1
         self.realized_since_skim += pnl
         self.realized_pnl += pnl
         if pnl >= 0:
@@ -949,10 +966,12 @@ class AutoTrader:
             self.gross_loss += abs(pnl)
         if pnl >= 0:
             self.wins += 1
+            self.lifetime_wins += 1
             self.consecutive_losses = 0
             self.recent_outcomes.append(1)
         else:
             self.losses += 1
+            self.lifetime_losses += 1
             self.daily_loss_sol += abs(pnl)
             self.consecutive_losses += 1
             self.recent_outcomes.append(0)

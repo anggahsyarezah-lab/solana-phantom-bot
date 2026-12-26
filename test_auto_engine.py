@@ -355,6 +355,20 @@ class AutoEngineTest(unittest.TestCase):
         self.assertEqual(eng.rejected, 1)
         self.assertEqual(eng.rugs_blocked, 1)
 
+    def test_readiness_keeps_lifetime_wins_after_day_roll(self) -> None:
+        bot = AutoTrader()
+        bot.lifetime_wins = 2
+        bot.lifetime_losses = 1
+        bot.lifetime_trades = 3
+        bot.wins = 0
+        bot.losses = 0
+        bot.total_trades = 0
+        bot.gross_win = 0.04
+        bot.gross_loss = 0.02
+        ready = readiness_score(bot._ledger_snapshot())
+        self.assertEqual(ready["trades"], 3)
+        self.assertEqual(ready["win_rate"], 66.7)
+
     def test_stop_clears_desired_running(self) -> None:
         bot = AutoTrader()
         bot.desired_running = True
