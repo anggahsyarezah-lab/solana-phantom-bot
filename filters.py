@@ -47,7 +47,7 @@ CHECK_NAMES = [
 ]
 
 # Reasons that count as "rugs blocked" in the footer stats.
-RUG_REASONS = {"dev buy", "mayhem mode", "serial dev", "goplus risk", "low liquidity", "abnormal reserves"}
+RUG_REASONS = {"dev buy", "mayhem mode", "serial dev", "goplus risk", "low liquidity", "abnormal reserves", "dump", "sell cascade", "dev dump"}
 
 _SPAM_WORDS = (
     "airdrop", "giveaway", "presale", "100x", "1000x", "rugpull", "claim free", "free mint",
@@ -245,11 +245,12 @@ class SevenCheckEngine:
         else:
             checks.append(_chk(2, True, f"bonding {bonding:.1f}% in {s.min_bonding_pct:g}-{s.max_bonding_pct:g}%"))
 
-        # 4 Not Mayhem Mode
-        ok = not (t.mayhem and s.reject_mayhem_mode)
-        checks.append(_chk(3, ok, "mayhem mode launch" if t.mayhem else "normal launch"))
-        if not ok:
-            fails.append("mayhem mode")
+        # 4 Mayhem Mode is a risk warning, not an automatic rug. Hard-rejecting it
+        # blocked nearly every live pump.fun launch and left SIM with zero entries.
+        if t.mayhem and s.reject_mayhem_mode:
+            checks.append(_chk(3, True, "mayhem mode launch - score penalty", state="warn"))
+        else:
+            checks.append(_chk(3, True, "normal launch"))
 
         # 5 Creator / Serial Dev
         dev_prev = int(ctx.get("dev_prev", 0))
@@ -358,8 +359,15 @@ class SevenCheckEngine:
 
     def count_final(self, mint: str, verdict: Dict[str, Any]) -> Optional[str]:
         """Count a token once when it reaches a final verdict. Returns 'rug' marker info."""
-        if verdict["verdict"] == "WAITING" or mint in self._counted:
+        if verdict["verdict"] == "WAITING":
             return None
+        prev = self._counted.get(mint)
+        if prev == verdict["verdict"]:
+            return None
+        if prev == "PASSED":
+            self.passed = max(0, self.passed - 1)
+        elif prev == "REJECTED":
+            self.rejected = max(0, self.rejected - 1)
         self._counted[mint] = verdict["verdict"]
         if verdict["verdict"] == "PASSED":
             self.passed += 1
@@ -373,6 +381,30 @@ class SevenCheckEngine:
         if rug:
             self.rugs_blocked += 1
         return "rug" if rug else None
+
+    def export_stats(self) -> Dict[str, Any]:
+        return {
+            "scanned": self.scanned,
+            "passed": self.passed,
+            "rejected": self.rejected,
+            "rugs_blocked": self.rugs_blocked,
+            "reasons": dict(self.reasons),
+            "counted": dict(self._counted),
+        }
+
+    def import_stats(self, data: Optional[Dict[str, Any]]) -> None:
+        if not isinstance(data, dict):
+            return
+        self.scanned = int(data.get("scanned") or 0)
+        self.passed = int(data.get("passed") or 0)
+        self.rejected = int(data.get("rejected") or 0)
+        self.rugs_blocked = int(data.get("rugs_blocked") or 0)
+        reasons = data.get("reasons") or {}
+        if isinstance(reasons, dict):
+            self.reasons = defaultdict(int, {str(k): int(v) for k, v in reasons.items()})
+        counted = data.get("counted") or {}
+        if isinstance(counted, dict):
+            self._counted = {str(k): str(v) for k, v in counted.items()}
 
     def stats(self) -> Dict[str, Any]:
         return {

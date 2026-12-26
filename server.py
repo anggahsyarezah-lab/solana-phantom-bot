@@ -3,7 +3,7 @@ ApexPump - Solana Phantom Mobile PWA backend (FastAPI + WebSocket).
 
 Modes
 -----
-* SIM      : paper trading on a virtual $50 balance (default). No wallet involved.
+* SIM      : paper trading on a virtual Rp 83.000.000 balance (default). No wallet involved.
 * PHANTOM  : NON-CUSTODIAL. The server only *builds unsigned* swap transactions
              (PumpPortal Local Trade API, Jupiter fallback). The transaction is
              signed and sent ONLY inside the user's Phantom wallet after the user
@@ -29,6 +29,7 @@ import math
 import os
 import random
 import re
+import secrets
 import socket
 import struct
 import time
@@ -38,13 +39,51 @@ import urllib.request
 from collections import deque
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from auth import (
+    COOKIE_NAME,
+    NonceStore,
+    RateLimiter,
+    decode_signature,
+    mint_session_cookie,
+    read_session_cookie,
+    verify_ed25519,
+)
 from filters import CHECK_NAMES, FilterSettings, SevenCheckEngine, TokenInfo, bonding_progress_pct
+from live import (
+    DEFAULT_LIVE_SETTINGS,
+    TOKEN_2022,
+    TOKEN_PROGRAM,
+    clamp_live_settings,
+    dex_badge,
+    holder_concentration,
+    lookup_price,
+    parse_token_accounts,
+    sniper_heuristic,
+    utc_day,
+)
+from auto_store import load_state, save_state
+from auto_trader import (
+    AutoTrader,
+    build_sol_transfer,
+    burner_pubkey,
+    clamp_auto_config,
+    load_burner_keypair,
+    owner_wallet,
+    secrets_ready,
+    sign_unsigned_tx,
+    skim_amount,
+    readiness_score,
+    SIM_START_IDR,
+    USD_IDR_FALLBACK,
+    sim_start_sol,
+    sol_to_idr,
+)
 from paper_trader import PaperSettings, PaperTrader
 
 try:
@@ -62,6 +101,7 @@ TOKEN_DECIMALS = 1_000_000.0
 PUMP_TOTAL_SUPPLY = 1_000_000_000.0
 SOL_MINT = "So11111111111111111111111111111111111111112"
 APP_VERSION = "1.0.0"
+SERVER_STARTED = time.time()
 
 
 def load_env(path: Path) -> None:
@@ -85,6 +125,13 @@ JUPITER_BASES = [u.strip().rstrip("/") for u in os.environ.get(
 GOPLUS_URL = os.environ.get("GOPLUS_URL", "https://api.gopluslabs.io/api/v1/solana/token_security")
 GOPLUS_TIMEOUT = float(os.environ.get("GOPLUS_TIMEOUT_SEC", "3.5") or 3.5)
 SOLANA_RPC_URL = os.environ.get("SOLANA_RPC_URL", "https://api.mainnet-beta.solana.com").strip()
+SOLANA_RPC_FALLBACKS = [u.strip() for u in os.environ.get(
+    "SOLANA_RPC_FALLBACKS", "https://api.mainnet-beta.solana.com,https://solana-rpc.publicnode.com"
+).split(",") if u.strip() and u.strip() != SOLANA_RPC_URL]
+INFLIGHT: Dict[str, float] = {}
+LAST_SIG: Dict[str, str] = {}
+RPC_OK = False
+LAST_RPC_OK = 0.0
 SOL_PRICE_FALLBACK = float(os.environ.get("SOL_PRICE_USD", "150") or 150)
 FORCE_SIM = os.environ.get("FORCE_SIM_FEED", "false").strip().lower() in ("1", "true", "yes")
 DEFAULT_SLIPPAGE = float(os.environ.get("DEFAULT_SLIPPAGE_PCT", "15") or 15)
@@ -94,6 +141,7 @@ PORT = int(os.environ.get("PORT", "8083"))
 
 FEED_LIVE = "LIVE PUMP.FUN STREAM"
 FEED_SIM = "OFFLINE SIM FEED"
+FEED_RECONNECT = "RECONNECTING"
 
 _B58_RE = re.compile(r"^[1-9A-HJ-NP-Za-km-z]{32,44}$")
 
@@ -258,16 +306,58 @@ def goplus_lookup(mint: str) -> Dict[str, Any]:
     return {"status": "ok", "risky": bool(flags), "flags": flags}
 
 
+# ============================================================ per-wallet session
+class WalletSession:
+    """Isolated SIM session, settings and Phantom log for one signed-in wallet."""
+
+    def __init__(self, pubkey: str) -> None:
+        self.pubkey = pubkey
+        self.filters = SevenCheckEngine(FilterSettings())
+        self.paper = PaperTrader(PaperSettings())
+        self.session_started = time.time()
+        self.session_running = True
+        self.phantom_log: List[Dict[str, Any]] = []
+        self.events: deque = deque(maxlen=80)
+        self.live_settings: Dict[str, Any] = dict(DEFAULT_LIVE_SETTINGS)
+        self.cost_basis: Dict[str, Dict[str, Any]] = {}
+        self.live_fills: List[Dict[str, Any]] = []
+        self.daily_loss_sol = 0.0
+        self.daily_key = utc_day()
+
+    def event(self, kind: str, text: str) -> None:
+        self.events.appendleft({"t": time.time(), "kind": kind, "text": text})
+
+    def roll_live_day(self) -> None:
+        key = utc_day()
+        if key != self.daily_key:
+            self.daily_key = key
+            self.daily_loss_sol = 0.0
+
+    def live_buy_block(self, amount_sol: float) -> Optional[str]:
+        self.roll_live_day()
+        cap = float(self.live_settings.get("max_sol_per_trade") or 0.05)
+        if amount_sol > cap + 1e-12:
+            return f"buy exceeds max SOL per trade ({cap:g})"
+        limit = float(self.live_settings.get("daily_loss_limit_sol") or 0.20)
+        if self.daily_loss_sol >= limit:
+            return f"daily live loss limit reached ({self.daily_loss_sol:.4f} / {limit:g} SOL)"
+        return None
+
+
 # ============================================================ Bot
 class Bot:
     def __init__(self) -> None:
         self.filters = SevenCheckEngine(FilterSettings())
         self.paper = PaperTrader(PaperSettings())
-        self.feed_source = FEED_SIM
+        self.feed_source = FEED_RECONNECT
+        self.feed_live = False
+        self.last_live_msg = 0.0
         self.feed_detail = "starting"
         self.trade_stream = "off"
         self.sol_usd = SOL_PRICE_FALLBACK
         self.sol_usd_source = "fallback"
+        self.usd_idr = USD_IDR_FALLBACK
+        self.usd_idr_source = "fallback"
         self.tokens: Dict[str, Dict[str, Any]] = {}
         self.order: deque = deque(maxlen=400)
         self.watch: Dict[str, Dict[str, Any]] = {}
@@ -276,12 +366,30 @@ class Bot:
         self.live_connected = False
         self.started = time.time()
         self.session_started = time.time()
-        self.session_running = True
+        self.session_running = False
         self.tasks: List[asyncio.Task] = []
         self.lock = asyncio.Lock()
         self.goplus_queue: "asyncio.Queue[str]" = asyncio.Queue(maxsize=500)
-        self.phantom_log: List[Dict[str, Any]] = []
+        self.holder_queue: "asyncio.Queue[str]" = asyncio.Queue(maxsize=500)
+        self.wallets: Dict[str, WalletSession] = {}
         self.active_mint: Optional[str] = None
+
+    def wallet(self, pubkey: str) -> WalletSession:
+        sess = self.wallets.get(pubkey)
+        if sess is None:
+            sess = WalletSession(pubkey)
+            self.wallets[pubkey] = sess
+            if len(self.wallets) > 500:
+                oldest = next(iter(self.wallets))
+                if oldest != pubkey:
+                    self.wallets.pop(oldest, None)
+        return sess
+
+    def held_mints(self) -> Set[str]:
+        held: Set[str] = set()
+        for sess in self.wallets.values():
+            held.update(sess.paper.positions)
+        return held
 
     def event(self, kind: str, text: str) -> None:
         self.events.appendleft({"t": time.time(), "kind": kind, "text": text})
@@ -316,37 +424,72 @@ class Bot:
             "goplus_state": v["goplus_state"],
         })
         self.filters.count_final(mint, v)
+        for sess in self.wallets.values():
+            sess.filters.count_final(mint, self._wallet_verdict(sess, info))
+        holders = info.get("holders") or {}
+        age = time.time() - float(info.get("created") or time.time())
+        sniper = sniper_heuristic(info["ti"].dev_buy_pct, float(info.get("bonding_pct") or 0), age, holders.get("top10_pct"))
+        row.update({
+            "dex_status": dex_badge(bool(info.get("complete")), info.get("price_info")),
+            "top10_holder_pct": holders.get("top10_pct"),
+            "holder_warning": bool(holders.get("top10_warning")),
+            "sniper_risk": sniper["sniper_risk"],
+            "sniper_reasons": sniper["sniper_reasons"],
+        })
         if v["verdict"] == "PASSED" and prev != "PASSED":
             row["passed_at"] = time.time()
             self.active_mint = mint
             self._try_sim_buy(mint)
-        elif v["verdict"] == "PASSED" and not row.get("action") and self.session_running:
+        elif v["verdict"] == "PASSED":
             self._try_sim_buy(mint)
+
+    def _wallet_verdict(self, sess: WalletSession, info: Dict[str, Any]) -> Dict[str, Any]:
+        return sess.filters.evaluate(
+            info["ti"], info["ctx"], bonding_pct=info.get("bonding_pct"),
+            goplus=info.get("goplus"), abnormal=info.get("abnormal", False),
+        )
 
     def _try_sim_buy(self, mint: str) -> None:
         info = self.tokens.get(mint)
-        if not info or not self.session_running:
+        if not info:
             return
         row = info["row"]
-        if row.get("action") == "BOUGHT" or mint in self.paper.traded_mints:
+        bought = False
+        if row.get("feed") != FEED_LIVE:
             return
-        block = self.paper.can_open(mint)
-        if block is None:
-            pos = self.paper.open_position(row, info["price_sol"], self.sol_usd, row["feed"])
-            if pos:
-                row["action"] = "BOUGHT"
-                row["sim_entry_usd"] = pos["size_usd"]
-                self.event("buy", f"SIM BUY ${row['symbol']} | score {row['score']} | ${pos['size_usd']:.2f}")
-                if row["feed"] == FEED_LIVE and info.get("bonding_curve_key"):
-                    self.watch[mint] = {"curve": info["bonding_curve_key"], "until": time.time() + 3600, "kind": "pos"}
-            else:
-                row["action"] = "SKIP (balance)"
-        else:
-            row["action"] = f"SKIP ({block})"
+        books = [(None, self.paper, row)]
+        for sess in self.wallets.values():
+            if not sess.session_running:
+                continue
+            verdict = self._wallet_verdict(sess, info)
+            if verdict["verdict"] != "PASSED":
+                continue
+            books.append((sess, sess.paper, dict(row, score=verdict["score"])))
+        for sess, paper, token_row in books:
+            if sess is None and row.get("verdict") != "PASSED":
+                continue
+            if mint in paper.traded_mints:
+                continue
+            block = paper.can_open(mint)
+            if block is None:
+                pos = paper.open_position(token_row, info["price_sol"], self.sol_usd, row["feed"])
+                if pos:
+                    bought = True
+                    text = f"SIM BUY ${row['symbol']} | score {token_row.get('score')} | ${pos['size_usd']:.2f}"
+                    if sess is None:
+                        self.event("buy", text)
+                    else:
+                        sess.event("buy", text)
+                    if row["feed"] == FEED_LIVE and info.get("bonding_curve_key"):
+                        self.watch[mint] = {"curve": info["bonding_curve_key"], "until": time.time() + 3600, "kind": "pos"}
+        if bought:
+            row["action"] = "BOUGHT"
 
     def handle_new_token(self, t: TokenInfo, feed: str) -> Dict[str, Any]:
         now = time.time()
         ctx = self.filters.register(t, now)
+        for sess in self.wallets.values():
+            sess.filters.register(t, now)
         mcap_sol = t.market_cap_sol or (t.v_sol / t.v_tokens * PUMP_TOTAL_SUPPLY if t.v_tokens else 0.0)
         price_sol = (mcap_sol / PUMP_TOTAL_SUPPLY) if mcap_sol else ((t.v_sol / t.v_tokens) if t.v_tokens else 0.0)
         row: Dict[str, Any] = {
@@ -354,7 +497,7 @@ class Bot:
             "market_cap_sol": round(mcap_sol, 3), "market_cap_usd": round(mcap_sol * self.sol_usd, 0),
             "dev_buy_pct": round(t.dev_buy_pct, 2), "dev_buy_sol": round(t.dev_buy_sol, 4),
             "v_sol": round(t.v_sol, 3), "feed": feed, "mayhem": t.mayhem, "action": "",
-            "verdict": "PENDING", "sim_result": None,
+            "verdict": "PENDING", "sim_result": None, "copycat": bool(ctx.get("duplicate")),
         }
         info = {"price_sol": price_sol, "mcap_sol": mcap_sol, "row": row, "ti": t, "ctx": ctx,
                 "bonding_curve_key": t.bonding_curve_key, "anomaly": 0, "created": now,
@@ -365,7 +508,7 @@ class Bot:
         self.order.appendleft(t.mint)
         if len(self.tokens) > 1500:
             for k in list(self.tokens.keys())[:500]:
-                if k not in self.paper.positions and k != self.active_mint:
+                if k not in self.held_mints() and k != self.active_mint:
                     self.tokens.pop(k, None)
         if self.filters.s.goplus_enabled and feed == FEED_LIVE:
             try:
@@ -376,6 +519,11 @@ class Bot:
             info["goplus"] = {"status": "not_indexed"}
         else:
             info["goplus"] = self._sim_goplus()
+        if feed == FEED_LIVE:
+            try:
+                self.holder_queue.put_nowait(t.mint)
+            except asyncio.QueueFull:
+                info["holders"] = {"status": "error"}
         if feed == FEED_LIVE and t.bonding_curve_key:
             self.watch[t.mint] = {"curve": t.bonding_curve_key, "until": now + 900, "kind": "scan"}
         self._reevaluate(t.mint)
@@ -388,6 +536,40 @@ class Bot:
             return {"status": "ok", "risky": True, "flags": ["freeze authority active"]}
         return {"status": "ok", "risky": False, "flags": []}
 
+    def note_trade(self, mint: str, side: str, trader: str) -> None:
+        info = self.tokens.get(mint)
+        if not info:
+            return
+        row = info["row"]
+        row["trade_samples"] = int(row.get("trade_samples") or 0) + 1
+        if side == "buy":
+            row["buys"] = int(row.get("buys") or 0) + 1
+            buyers = info.setdefault("buyers", set())
+            before = len(buyers)
+            if trader:
+                buyers.add(trader)
+            row["unique_buyers"] = len(buyers)
+            row["buyer_growth"] = len(buyers) - before if trader else 0
+            if len(buyers) > before:
+                row["buyer_growth"] = 1
+        elif side == "sell":
+            row["sells"] = int(row.get("sells") or 0) + 1
+            creator = str(row.get("creator") or "")
+            age = time.time() - float(info.get("created") or time.time())
+            if creator and trader == creator and age <= 180:
+                row["dev_sold"] = True
+            recent = info.setdefault("sell_times", [])
+            recent.append(time.time())
+            info["sell_times"] = [t for t in recent if time.time() - t <= 20]
+            if len(info["sell_times"]) >= 4:
+                row["sell_cascade"] = True
+                if row.get("verdict") == "PASSED":
+                    row["verdict"] = "REJECTED"
+                    row["reason"] = "sell cascade"
+                    row["reasons"] = ["sell cascade"]
+                    row["tag"] = "BLOCKED"
+                    self.filters.count_final(mint, row)
+
     def handle_price(self, mint: str, price_sol: float, complete: bool = False,
                      bonding_pct: Optional[float] = None) -> None:
         info = self.tokens.get(mint)
@@ -398,15 +580,21 @@ class Bot:
             if ratio > 50.0 or (ratio < 0.02 and price_sol * PUMP_TOTAL_SUPPLY < 0.05):
                 info["anomaly"] = info.get("anomaly", 0) + 1
                 info["abnormal"] = True
-                if mint in self.paper.positions:
-                    tr = self.paper.close_position(mint, "Price Anomaly")
-                    if tr:
-                        self.on_closed(tr)
+                for sess in self.wallets.values():
+                    if mint in sess.paper.positions:
+                        tr = sess.paper.close_position(mint, "Price Anomaly")
+                        if tr:
+                            self.on_closed(tr, sess)
                 self.watch.pop(mint, None)
                 self._reevaluate(mint)
                 return
+        prev_peak = float(info.get("peak_mcap_usd") or 0)
         info["price_sol"] = price_sol
         info["mcap_sol"] = price_sol * PUMP_TOTAL_SUPPLY
+        mcap_usd = info["mcap_sol"] * self.sol_usd
+        info["peak_mcap_usd"] = max(prev_peak, mcap_usd)
+        if info["peak_mcap_usd"] > 0 and mcap_usd <= info["peak_mcap_usd"] * 0.70:
+            info["row"]["dumping"] = True
         if bonding_pct is None:
             try:
                 vt = math.sqrt(30.0 * 1_073_000_000.0 / price_sol)
@@ -419,15 +607,28 @@ class Bot:
         info["complete"] = complete or info.get("complete", False)
         self._push_hist(info, time.time())
         row = info["row"]
-        if row["verdict"] in ("WAITING", "PASSED") or mint in self.paper.positions:
+        if row.get("dumping") and row.get("verdict") == "PASSED":
+            row["verdict"] = "REJECTED"
+            row["reason"] = "dump"
+            row["reasons"] = ["dump"]
+            row["tag"] = "BLOCKED"
+            row["score"] = min(int(row.get("score") or 0), 40)
+            self.filters.count_final(mint, row)
+            for sess in self.wallets.values():
+                sess.filters.count_final(mint, row)
+        if row["verdict"] in ("WAITING", "PASSED") or mint in self.held_mints():
             self._reevaluate(mint)
         trade = self.paper.on_price(mint, price_sol, complete=complete)
         if trade:
-            self.on_closed(trade)
+            self.on_closed(trade, None)
+        for sess in self.wallets.values():
+            trade = sess.paper.on_price(mint, price_sol, complete=complete)
+            if trade:
+                self.on_closed(trade, sess)
 
-    def on_closed(self, trade: Dict[str, Any]) -> None:
+    def on_closed(self, trade: Dict[str, Any], sess: Optional[WalletSession] = None) -> None:
         info = self.tokens.get(trade["mint"])
-        if info:
+        if info and sess is None:
             info["row"]["sim_result"] = {
                 "pnl_usd": trade["pnl_usd"], "pnl_pct": trade["pnl_pct"], "reason": trade["reason"],
                 "closed_at": trade["closed_at"],
@@ -437,8 +638,9 @@ class Bot:
         if w and w.get("kind") == "pos":
             w["kind"] = "scan"
             w["until"] = min(w["until"], time.time() + 300)
-        self.event("win" if trade["pnl_usd"] >= 0 else "loss",
-                   f"SIM SELL ${trade['symbol']} | {trade['reason']} | {trade['pnl_usd']:+.2f} USD ({trade['pnl_pct']:+.1f}%)")
+        target = sess.event if sess is not None else self.event
+        target("win" if trade["pnl_usd"] >= 0 else "loss",
+               f"SIM SELL ${trade['symbol']} | {trade['reason']} | {trade['pnl_usd']:+.2f} USD ({trade['pnl_pct']:+.1f}%)")
 
     def expire_waiting(self) -> None:
         now = time.time()
@@ -452,7 +654,7 @@ class Bot:
                 info["goplus"] = {"status": "error"}
                 self._reevaluate(mint)
 
-    def token_view(self, mint: str) -> Optional[Dict[str, Any]]:
+    def token_view(self, mint: str, pubkey: Optional[str] = None) -> Optional[Dict[str, Any]]:
         info = self.tokens.get(mint)
         if not info:
             return None
@@ -463,10 +665,11 @@ class Bot:
         row["age_sec"] = round(time.time() - info["created"], 0)
         row["history"] = info["hist"][-160:]
         row["complete"] = bool(info.get("complete", False))
-        pos = self.paper.positions.get(mint)
+        paper = self.wallets[pubkey].paper if pubkey and pubkey in self.wallets else None
+        pos = paper.positions.get(mint) if paper else None
         row["sim_open"] = bool(pos)
-        if pos:
-            exit_price = pos["last_price"] * (1.0 - self.paper._cost())
+        if pos and paper:
+            exit_price = pos["last_price"] * (1.0 - paper._cost())
             size = pos["size_usd"]
             val = pos["qty"] * exit_price * pos.get("sol_usd_now", pos["sol_usd_entry"])
             row["sim_pnl_pct"] = round((exit_price / pos["entry_price"] - 1.0) * 100.0, 2)
@@ -474,8 +677,11 @@ class Bot:
             row["sim_size_usd"] = size
         return row
 
-    def state(self) -> Dict[str, Any]:
-        p = self.paper.snapshot()
+    def state(self, pubkey: Optional[str] = None) -> Dict[str, Any]:
+        sess = self.wallets.get(pubkey) if pubkey else None
+        paper = sess.paper if sess else self.paper
+        filters = sess.filters if sess else self.filters
+        p = paper.snapshot()
         feed = []
         now = time.time()
         for mint in list(self.order)[:70]:
@@ -483,15 +689,27 @@ class Bot:
             if not info:
                 continue
             r = dict(info["row"])
+            if sess:
+                verdict = self._wallet_verdict(sess, info)
+                r.update({
+                    "verdict": verdict["verdict"], "reason": verdict["reason"], "reasons": verdict["reasons"],
+                    "tag": verdict["tag"], "score": verdict["score"], "checks": verdict["checks"],
+                    "passed_checks": verdict["passed_checks"], "checks_label": verdict["checks_label"],
+                })
             r["market_cap_usd"] = round(info["mcap_sol"] * self.sol_usd, 0)
             r["bonding_pct"] = round(info.get("bonding_pct", 0.0), 2)
             r["age_sec"] = round(now - info["created"], 0)
             feed.append(r)
         if (self.active_mint is None or self.active_mint not in self.tokens) and feed:
             self.active_mint = feed[0]["mint"]
-        active = self.token_view(self.active_mint) if self.active_mint else None
-        stats = self.filters.stats()
+        active = self.token_view(self.active_mint, pubkey) if self.active_mint else None
+        stats = filters.stats() if sess else self.filters.stats()
         waiting = sum(1 for i in self.tokens.values() if i["row"]["verdict"] == "WAITING")
+        started = self.session_started
+        if auto.started_at:
+            started = min(started, auto.started_at) if started else auto.started_at
+        running = bool(auto.running or self.paper.running or (sess and sess.session_running and sess.paper.running))
+        events = list(sess.events)[:30] if sess else list(self.events)[:30]
         return {
             "server_time": now,
             "app": "ApexPump",
@@ -501,24 +719,59 @@ class Bot:
             "trade_stream": self.trade_stream,
             "sol_usd": round(self.sol_usd, 4),
             "sol_usd_source": self.sol_usd_source,
+            "usd_idr": round(self.usd_idr, 2),
+            "usd_idr_source": self.usd_idr_source,
+            "sol_idr": round(self.sol_usd * self.usd_idr, 2),
+            "authenticated": bool(sess),
+            "wallet": pubkey if sess else None,
             "session": {
-                "running": self.session_running and self.paper.running,
-                "started_at": self.session_started,
-                "elapsed_sec": round(now - self.session_started, 0),
+                "running": running,
+                "started_at": started,
+                "elapsed_sec": round(now - started, 0),
             },
             "paper": p,
-            "filters": self.filters.s.to_dict(),
+            "auto": {
+                "running": bool(auto.running),
+                "desired_running": bool(auto.desired_running),
+                "execution_mode": auto.execution_mode,
+                "sim_balance": round(auto.sim_balance if auto.execution_mode == "sim" else float((auto.ledgers.get("sim") or {}).get("balance") or 0), 6),
+                "sim_balance_idr": round(sol_to_idr(auto.sim_balance if auto.execution_mode == "sim" else float((auto.ledgers.get("sim") or {}).get("balance") or 0), self.sol_usd, self.usd_idr), 0),
+                "sim_start_idr": SIM_START_IDR,
+                "sim_equity_idr": round(sol_to_idr(_sim_equity_sol(), self.sol_usd, self.usd_idr), 0),
+                "sim_trades": int(auto.sim_trade_count()),
+                "open_positions": len(auto.positions),
+                "positions": [{
+                    "symbol": p.get("symbol"), "entry_sol": p.get("entry_sol"),
+                    "pnl_pct": p.get("pnl_pct"), "peak_pnl_pct": p.get("peak_pnl_pct"),
+                } for p in auto.positions.values()],
+                "diagnostics": {
+                    "tokens_seen": auto.tokens_seen,
+                    "skip_reasons": dict(sorted(auto.skip_counts.items(), key=lambda kv: -kv[1])[:8]),
+                },
+                "readiness": readiness_score(auto.ledgers["sim"] if auto.execution_mode != "sim" else auto._ledger_snapshot()),
+                "preflight": preflight_status(),
+                "closed_trades": _closed_trades_public(),
+                "portfolio_stats": _portfolio_stats_public(),
+            },
+            "owner": {
+                "linked": bool(owner_wallet()),
+                "short": _short_wallet(owner_wallet()),
+                "label": auto.owner_label or "",
+                "wallet": owner_wallet() or "",
+            },
+            "filters": filters.s.to_dict(),
             "check_names": CHECK_NAMES,
             "stats": {**stats, "waiting": waiting, "trades": p["closed_count"] + p["active_positions"]},
             "feed": feed,
             "active": active,
-            "events": list(self.events)[:30],
+            "events": events,
             "custody": "non-custodial: transactions are signed only inside Phantom",
         }
 
-    def summary(self) -> Dict[str, Any]:
-        p = self.paper.snapshot()
-        stats = self.filters.stats()
+    def summary(self, pubkey: str) -> Dict[str, Any]:
+        sess = self.wallet(pubkey)
+        p = sess.paper.snapshot()
+        stats = sess.filters.stats()
         start = p["starting_balance_usd"]
         final = p["equity_usd"]
         return {
@@ -535,12 +788,12 @@ class Bot:
             "rejected": stats["rejected"],
             "rugs_blocked": stats["rugs_blocked"],
             "trades": p["closed_count"] + p["active_positions"],
-            "closed_trades": list(reversed(self.paper.closed[-100:])),
+            "closed_trades": list(reversed(sess.paper.closed[-100:])),
             "open_positions": p["positions"],
-            "session_elapsed_sec": round(time.time() - self.session_started, 0),
+            "session_elapsed_sec": round(time.time() - sess.session_started, 0),
             "reasons": stats["reasons"],
             "feed_source": self.feed_source,
-            "phantom_log": list(reversed(self.phantom_log)),
+            "phantom_log": list(reversed(sess.phantom_log)),
         }
 
     async def broadcast(self) -> None:
@@ -554,7 +807,112 @@ class Bot:
                 self.clients.discard(ws)
 
 
+def _closed_trades_public() -> List[Dict[str, Any]]:
+    led = auto.ledgers.get("sim") if auto.execution_mode != "sim" else None
+    history = auto.history if auto.execution_mode == "sim" else list((led or {}).get("history") or [])
+    out = []
+    for row in reversed(history):
+        if row.get("side") != "sell":
+            continue
+        pnl_sol = float(row.get("pnl_sol") or 0)
+        out.append({
+            "symbol": row.get("symbol") or "?",
+            "pnl_idr": round(sol_to_idr(pnl_sol, bot.sol_usd, bot.usd_idr), 0),
+            "pnl_pct": round(float(row.get("pnl_pct") or 0), 2),
+            "hold_sec": round(float(row.get("hold_sec") or 0), 1),
+            "reason": row.get("reason") or "",
+        })
+        if len(out) >= 8:
+            break
+    return out
+
+
+def _short_wallet(pubkey: str) -> str:
+    pubkey = str(pubkey or "")
+    if len(pubkey) < 10:
+        return pubkey
+    return pubkey[:4] + "..." + pubkey[-4:]
+
+
+def _portfolio_stats_public() -> Dict[str, Any]:
+    stats = auto.portfolio_stats()
+    curve = [round(sol_to_idr(float(x), bot.sol_usd, bot.usd_idr), 0) for x in stats.get("equity_curve") or []]
+    return {
+        "best_idr": round(sol_to_idr(float(stats.get("best_sol") or 0), bot.sol_usd, bot.usd_idr), 0),
+        "worst_idr": round(sol_to_idr(float(stats.get("worst_sol") or 0), bot.sol_usd, bot.usd_idr), 0),
+        "avg_win_idr": round(sol_to_idr(float(stats.get("avg_win_sol") or 0), bot.sol_usd, bot.usd_idr), 0),
+        "avg_loss_idr": round(sol_to_idr(float(stats.get("avg_loss_sol") or 0), bot.sol_usd, bot.usd_idr), 0),
+        "win_streak": int(stats.get("win_streak") or 0),
+        "equity_curve_idr": curve,
+        "avg_fill_latency_ms": round(float(getattr(auto, "avg_fill_latency_ms", 0) or 0), 0),
+        "avg_actual_slippage_pct": round(float(getattr(auto, "avg_actual_slippage_pct", 0) or 0), 2),
+    }
+
+
+def token_safety_block(mint: str, row: Optional[Dict[str, Any]] = None) -> Optional[str]:
+    info = bot.tokens.get(mint) or {}
+    gp = info.get("goplus") or {}
+    row = row or info.get("row") or {}
+    flags = [str(x).lower() for x in (gp.get("flags") or [])]
+    if gp.get("status") == "ok" and gp.get("risky"):
+        return "token safety gate"
+    if any("mint authority" in f or "freeze authority" in f or "non-transferable" in f or "transfer hook" in f for f in flags):
+        return "token safety gate"
+    top10 = row.get("top10_holder_pct")
+    if top10 is not None and float(top10) >= 40.0:
+        return "holder concentration"
+    if row.get("holder_warning") or row.get("sniper_risk"):
+        return "token safety gate"
+    return None
+
+
+async def pretrade_quote_ok(mint: str, amount_sol: float, slippage: float) -> Optional[str]:
+    amount_raw = int(float(amount_sol) * LAMPORTS)
+    if amount_raw <= 0:
+        return "invalid quote size"
+    last_err = "quote unavailable"
+    for base in JUPITER_BASES:
+        try:
+            q = await asyncio.to_thread(
+                _http,
+                f"{base}/quote?inputMint={SOL_MINT}&outputMint={mint}&amount={amount_raw}&slippageBps={int(max(1, slippage * 100))}",
+                None,
+                8.0,
+            )
+            if not isinstance(q, dict) or not q.get("outAmount"):
+                raise RuntimeError("empty quote")
+            impact = float(q.get("priceImpactPct") or 0)
+            if impact > 8.0:
+                return "price impact too high"
+            return None
+        except Exception as e:
+            last_err = type(e).__name__
+            continue
+    info = bot.tokens.get(mint) or {}
+    v_sol = float((info.get("row") or {}).get("v_sol") or 0)
+    if v_sol > 0 and float(amount_sol) / v_sol > 0.08:
+        return "price impact too high"
+    if v_sol > 0:
+        return None
+    return last_err
+
+
+def _sim_equity_sol() -> float:
+    if auto.execution_mode == "sim":
+        cash = float(auto.sim_balance)
+        positions = auto.positions
+    else:
+        led = auto.ledgers.get("sim") or {}
+        cash = float(led.get("balance") or 0)
+        positions = led.get("positions") or {}
+    locked = 0.0
+    for pos in positions.values():
+        locked += float(pos.get("entry_sol") or 0) * (1.0 + float(pos.get("pnl_pct") or 0) / 100.0)
+    return cash + locked
+
+
 bot = Bot()
+auto = AutoTrader()
 
 
 # ============================================================ SOL price
@@ -570,13 +928,28 @@ async def sol_price_loop() -> None:
             try:
                 d = await asyncio.to_thread(_http_json, url, None, 6.0)
                 px = parse(d)
-                if px > 0:
+                if 5.0 <= px <= 2000.0:
                     bot.sol_usd = px
                     bot.sol_usd_source = url.split("/")[2]
                     ok = True
                     break
             except Exception:
                 continue
+        for url, parse in (
+            ("https://open.er-api.com/v6/latest/USD", lambda d: float((d.get("rates") or {}).get("IDR") or 0)),
+            ("https://api.frankfurter.app/latest?from=USD&to=IDR", lambda d: float((d.get("rates") or {}).get("IDR") or 0)),
+        ):
+            try:
+                d = await asyncio.to_thread(_http_json, url, None, 6.0)
+                fx = parse(d)
+                if 10000 <= fx <= 25000:
+                    bot.usd_idr = fx
+                    bot.usd_idr_source = url.split("/")[2]
+                    break
+            except Exception:
+                continue
+        if auto.execution_mode == "sim" and not auto.history and not auto.positions:
+            auto.retarget_untouched_sim(sim_start_sol(bot.sol_usd, bot.usd_idr))
         await asyncio.sleep(120 if ok else 30)
 
 
@@ -600,6 +973,33 @@ async def goplus_worker() -> None:
 
     while True:
         mint = await bot.goplus_queue.get()
+        asyncio.create_task(run_one(mint))
+
+
+async def holder_worker() -> None:
+    sem = asyncio.Semaphore(3)
+
+    async def run_one(mint: str) -> None:
+        async with sem:
+            info = bot.tokens.get(mint) or {}
+            exclude = [info.get("bonding_curve_key") or "", info.get("ti").creator if info.get("ti") else ""]
+            try:
+                res = await asyncio.to_thread(
+                    holder_concentration,
+                    lambda method, params: _http_json(SOLANA_RPC_URL, {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}, 8.0).get("result"),
+                    mint,
+                    exclude,
+                )
+            except Exception:
+                res = {"status": "error", "top10_pct": None, "top10_warning": False}
+        async with bot.lock:
+            cur = bot.tokens.get(mint)
+            if cur is not None:
+                cur["holders"] = res
+                bot._reevaluate(mint)
+
+    while True:
+        mint = await bot.holder_queue.get()
         asyncio.create_task(run_one(mint))
 
 
@@ -627,22 +1027,72 @@ def parse_new_token(d: Dict[str, Any]) -> Optional[TokenInfo]:
         return None
 
 
+async def live_http_fallback_loop() -> None:
+    while True:
+        await asyncio.sleep(8.0)
+        if FORCE_SIM or bot.feed_live:
+            continue
+        try:
+            data = await asyncio.to_thread(
+                _http_json, "https://api.dexscreener.com/latest/dex/search?q=pumpfun", None, 8.0
+            )
+        except Exception:
+            continue
+        pairs = [p for p in (data or {}).get("pairs") or [] if p.get("chainId") == "solana" and p.get("dexId") == "pumpfun"]
+        if not pairs:
+            continue
+        added = 0
+        async with bot.lock:
+            for pair in pairs[:20]:
+                base = pair.get("baseToken") or {}
+                mint = str(base.get("address") or "")
+                if not mint or mint in bot.tokens:
+                    px = float(pair.get("priceNative") or 0)
+                    if mint in bot.tokens and px > 0:
+                        bot.handle_price(mint, px)
+                    continue
+                price = float(pair.get("priceNative") or 0)
+                mcap_usd = float(pair.get("marketCap") or pair.get("fdv") or 0)
+                mcap_sol = (mcap_usd / bot.sol_usd) if bot.sol_usd else 0.0
+                tok = TokenInfo(
+                    mint=mint,
+                    name=str(base.get("name") or ""),
+                    symbol=str(base.get("symbol") or ""),
+                    creator="",
+                    market_cap_sol=mcap_sol,
+                    ts=time.time(),
+                )
+                bot.handle_new_token(tok, FEED_LIVE)
+                if price > 0:
+                    bot.handle_price(mint, price)
+                added += 1
+        if added or pairs:
+            bot.feed_source = FEED_LIVE
+            bot.feed_detail = "HTTP fallback: DexScreener pump.fun pairs"
+            bot.feed_live = True
+            bot.last_live_msg = time.time()
+
+
 async def live_feed_loop() -> None:
     backoff = 20.0
+    feed_failures = 0
     while True:
         if FORCE_SIM or websockets is None:
             await run_sim_feed(forever=True)
             continue
         url = PUMPPORTAL_WS + (f"?api-key={PUMPPORTAL_API_KEY}" if PUMPPORTAL_API_KEY else "")
         try:
-            async with websockets.connect(url, open_timeout=8, ping_interval=20, ping_timeout=20,
+            async with websockets.connect(url, open_timeout=15, ping_interval=25, ping_timeout=90,
                                           close_timeout=3, max_size=2 ** 22) as ws:
                 await ws.send(json.dumps({"method": "subscribeNewToken"}))
-                first = await asyncio.wait_for(ws.recv(), timeout=10)
+                first = await asyncio.wait_for(ws.recv(), timeout=20)
                 bot.live_connected = True
+                bot.feed_live = True
+                bot.last_live_msg = time.time()
                 bot.feed_source = FEED_LIVE
                 bot.feed_detail = "PumpPortal websocket connected (real pump.fun launches)"
                 backoff = 20.0
+                feed_failures = 0
                 trade_denied = not PUMPPORTAL_API_KEY
                 bot.trade_stream = ("RPC polling of bonding curves" if trade_denied
                                     else "PumpPortal token trades + RPC polling")
@@ -658,9 +1108,12 @@ async def live_feed_loop() -> None:
                             subscribed.update(keys)
                         last_sub = time.time()
                     try:
-                        raw = await asyncio.wait_for(ws.recv(), timeout=45)
+                        raw = await asyncio.wait_for(ws.recv(), timeout=20)
                     except asyncio.TimeoutError:
-                        raise ConnectionError("PumpPortal stream timeout (no messages for 45s)")
+                        if time.time() - bot.last_live_msg > 45:
+                            raise ConnectionError("PumpPortal silence watchdog")
+                        continue
+                    bot.last_live_msg = time.time()
                     try:
                         d = json.loads(raw)
                     except Exception:
@@ -688,16 +1141,20 @@ async def live_feed_loop() -> None:
                             if px > 0:
                                 async with bot.lock:
                                     bot.handle_price(d["mint"], px, bonding_pct=bp)
+                                    bot.note_trade(d["mint"], str(d.get("txType")), str(d.get("traderPublicKey") or ""))
                         except (TypeError, ValueError):
                             pass
         except asyncio.CancelledError:
             raise
         except Exception as e:
             bot.live_connected = False
+            bot.feed_live = False
             log.warning("PumpPortal unavailable: %s: %s", type(e).__name__, e)
-            bot.event("feed", f"PumpPortal unavailable ({type(e).__name__}) -> OFFLINE SIM FEED")
-            await run_sim_feed(duration=backoff)
-            backoff = min(backoff * 2, 120.0)
+            bot.feed_source = FEED_RECONNECT
+            bot.feed_detail = f"PumpPortal reconnecting ({type(e).__name__})"
+            bot.event("feed", f"PumpPortal reconnecting ({type(e).__name__}); new SIM entries paused")
+            feed_failures += 1
+            await asyncio.sleep(min(2.0 ** min(feed_failures, 4), 20.0))
 
 
 # ============================================================ RPC price polling
@@ -716,14 +1173,15 @@ def decode_curve(data_b64: str) -> Optional[Dict[str, Any]]:
 async def rpc_poll_loop() -> None:
     while True:
         await asyncio.sleep(3.0)
-        if bot.feed_source != FEED_LIVE:
+        if bot.feed_source not in (FEED_LIVE, FEED_RECONNECT):
             continue
         now = time.time()
         async with bot.lock:
+            held = bot.held_mints()
             for m in list(bot.watch.keys()):
-                if m not in bot.paper.positions and now > bot.watch[m]["until"]:
+                if m not in held and now > bot.watch[m]["until"]:
                     bot.watch.pop(m, None)
-            for m in bot.paper.positions:
+            for m in held:
                 if m not in bot.watch:
                     curve = bot.tokens.get(m, {}).get("bonding_curve_key")
                     if curve:
@@ -733,16 +1191,18 @@ async def rpc_poll_loop() -> None:
                 if curve:
                     bot.watch[bot.active_mint] = {"curve": curve, "until": now + 120, "kind": "view"}
             items = [(m, w["curve"]) for m, w in bot.watch.items() if w.get("curve")]
-            items.sort(key=lambda mc: (mc[0] not in bot.paper.positions, mc[0] != bot.active_mint))
+            def _poll_rank(mc):
+                mint = mc[0]
+                verdict = ((bot.tokens.get(mint) or {}).get("row") or {}).get("verdict")
+                return (mint not in held, verdict not in ("PASSED", "WAITING"), mint != bot.active_mint)
+            items.sort(key=_poll_rank)
             items = items[:100]
         if not items:
             continue
         try:
-            res = await asyncio.to_thread(
-                _http_json, SOLANA_RPC_URL,
-                {"jsonrpc": "2.0", "id": 1, "method": "getMultipleAccounts",
-                 "params": [[c for _, c in items], {"encoding": "base64", "commitment": "confirmed"}]}, 8.0)
-            values = res["result"]["value"]
+            res = await _rpc("getMultipleAccounts",
+                             [[c for _, c in items], {"encoding": "base64", "commitment": "confirmed"}], 8.0)
+            values = (res or {}).get("value") or []
         except Exception as e:
             log.debug("RPC poll failed: %s", e)
             continue
@@ -757,10 +1217,11 @@ async def rpc_poll_loop() -> None:
                     info = bot.tokens.get(mint)
                     if info:
                         info["abnormal"] = True
-                    if mint in bot.paper.positions:
-                        tr = bot.paper.close_position(mint, "Price Anomaly")
-                        if tr:
-                            bot.on_closed(tr)
+                    for sess in bot.wallets.values():
+                        if mint in sess.paper.positions:
+                            tr = sess.paper.close_position(mint, "Price Anomaly")
+                            if tr:
+                                bot.on_closed(tr, sess)
                     bot.watch.pop(mint, None)
                     continue
                 px = price_from_reserves(c["v_sol"], c["v_tokens"])  # raw units -> SOL per token
@@ -851,7 +1312,7 @@ async def run_sim_feed(duration: float = 30.0, forever: bool = False) -> None:
             next_launch = now + random.uniform(0.8, 2.5)
             if len(sims) > 400:
                 for k in list(sims.keys())[:200]:
-                    if k not in bot.paper.positions:
+                    if k not in bot.held_mints():
                         sims.pop(k, None)
         if now >= next_price:
             async with bot.lock:
@@ -869,9 +1330,14 @@ async def maintenance_loop() -> None:
         await asyncio.sleep(1.0)
         async with bot.lock:
             for tr in bot.paper.tick():
-                bot.on_closed(tr)
+                bot.on_closed(tr, None)
             bot.paper.record_equity()
+            for sess in bot.wallets.values():
+                for tr in sess.paper.tick():
+                    bot.on_closed(tr, sess)
+                sess.paper.record_equity()
             bot.expire_waiting()
+            persist_paper()
 
 
 async def broadcast_loop() -> None:
@@ -883,14 +1349,454 @@ async def broadcast_loop() -> None:
             log.debug("broadcast error %s", e)
 
 
+def order_in_flight(action: str, mint: str, now: Optional[float] = None) -> bool:
+    ts = INFLIGHT.get(f"{action}:{mint}")
+    return bool(ts and (now or time.time()) - ts < 45)
+
+
+def swap_source_order(graduated: bool, prefer_jupiter: bool = False) -> List[str]:
+    if prefer_jupiter or graduated:
+        return ["jupiter", "pumpportal"]
+    return ["pumpportal", "jupiter"]
+
+
+async def _rpc(method: str, params: list, timeout: float = 8.0) -> Any:
+    global RPC_OK, LAST_RPC_OK
+    last_err = "rpc failed"
+    for url in [SOLANA_RPC_URL] + SOLANA_RPC_FALLBACKS:
+        try:
+            res = await asyncio.to_thread(_http_json, url,
+                                          {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}, timeout)
+            if "error" in res:
+                raise RuntimeError(str(res["error"])[:200])
+            RPC_OK = True
+            LAST_RPC_OK = time.time()
+            return res.get("result")
+        except Exception as e:
+            last_err = type(e).__name__
+            continue
+    RPC_OK = False
+    raise RuntimeError(last_err)
+
+
+async def _burner_sol() -> float:
+    pk = burner_pubkey()
+    if not pk:
+        return 0.0
+    r = await _rpc("getBalance", [pk, {"commitment": "confirmed"}])
+    return int(r["value"]) / LAMPORTS
+
+
+PERSIST_OK = True
+
+
+def persist_auto() -> None:
+    global PERSIST_OK
+    try:
+        payload = auto.persist_payload()
+        payload["paper_state"] = bot.paper.export_state()
+        payload["filter_stats"] = bot.filters.export_stats()
+        payload["session_started"] = bot.session_started
+        payload["session_running"] = bot.session_running
+        save_state(payload)
+        PERSIST_OK = True
+    except Exception as e:
+        PERSIST_OK = False
+        log.warning("auto persist failed: %s", type(e).__name__)
+
+
+def persist_paper() -> None:
+    persist_auto()
+
+
+async def _simulate_and_send(signed: bytes) -> str:
+    b64 = base64.b64encode(signed).decode()
+    sim = await _rpc("simulateTransaction", [b64, {"encoding": "base64", "sigVerify": True, "commitment": "confirmed"}])
+    err = ((sim or {}).get("value") or {}).get("err")
+    if err is not None:
+        raise RuntimeError(f"simulation failed: {err}")
+    sig = await _rpc("sendTransaction", [b64, {"encoding": "base64", "skipPreflight": False, "preflightCommitment": "confirmed"}])
+    return str(sig)
+
+
+def feed_rug_ratio() -> float:
+    rows = []
+    for mint in list(bot.order)[:80]:
+        info = bot.tokens.get(mint)
+        if not info:
+            continue
+        row = info.get("row") or {}
+        if row.get("verdict") in ("PASSED", "REJECTED"):
+            rows.append(row)
+    if len(rows) < 8:
+        return 0.0
+    bad = 0
+    for row in rows:
+        reason = str(row.get("reason") or "").lower()
+        if row.get("holder_warning") or row.get("sniper_risk") or "rug" in reason:
+            bad += 1
+        elif row.get("verdict") == "REJECTED":
+            bad += 1
+    return bad / len(rows)
+
+
+async def maybe_skim_profit(balance: float) -> None:
+    if not auto.autopilot or not auto.auto_skim_profit or not secrets_ready():
+        return
+    reserve = float(auto.config["min_sol_reserve"])
+    working = float(auto.config["buy_amount_sol"]) * max(1, int(auto.config["max_open_positions"]))
+    amount = skim_amount(auto.realized_since_skim, balance, reserve, working)
+    if not amount:
+        return
+    dest = owner_wallet()
+    kp = load_burner_keypair()
+    if not dest or kp is None:
+        return
+    try:
+        bh = await _rpc("getLatestBlockhash", [{"commitment": "confirmed"}])
+        blockhash = ((bh or {}).get("value") or {}).get("blockhash")
+        signed = await asyncio.to_thread(build_sol_transfer, kp, dest, int(amount * LAMPORTS), blockhash)
+        sig = await _simulate_and_send(signed)
+    except Exception as e:
+        auto.last_error = type(e).__name__
+        auto.event("error", f"Auto-skim gagal: {type(e).__name__}")
+        return
+    auto.realized_since_skim = 0.0
+    auto.record_trade("skim", "", "PROFIT", sig, amount, "auto skim")
+    auto.event("skim", f"Kirim {amount:.4f} SOL profit ke Phantom utama · https://solscan.io/tx/{sig}")
+    persist_auto()
+
+
+def capped_priority_fee(trade_sol: float, fee_sol: float) -> float:
+    cap = max(0.00005, min(0.002, abs(float(trade_sol)) * 0.02))
+    return max(0.0, min(float(fee_sol), cap))
+
+
+async def _execute_swap(action: str, mint: str, amount: Any, denom_sol: bool) -> str:
+    lock_key = f"{action}:{mint}"
+    if order_in_flight(action, mint):
+        raise RuntimeError("order already in flight")
+    INFLIGHT[lock_key] = time.time()
+    pk = burner_pubkey()
+    last_err = "swap failed"
+    trade_sol = float(amount) if denom_sol else float(auto.config.get("buy_amount_sol") or 0.02)
+    try:
+        for attempt in range(3):
+            try:
+                slip = min(8.0 if action == "buy" else 12.0, float(auto.config["slippage_pct"]))
+                fee = capped_priority_fee(trade_sol, float(auto.config["priority_fee_sol"]) * (1.0 + attempt))
+                unsigned = await _build_unsigned_for(
+                    pk, action, mint, amount, denom_sol, slip, fee,
+                    prefer_jupiter=(action == "sell" and attempt > 0),
+                )
+                signed = await asyncio.to_thread(sign_unsigned_tx, unsigned)
+                sig = await _simulate_and_send(signed)
+                LAST_SIG[lock_key] = sig
+                if auto.autopilot:
+                    auto.reset_fees()
+                return sig
+            except Exception as e:
+                last_err = type(e).__name__
+                if auto.autopilot and attempt < 2:
+                    auto.bump_fees()
+                    auto.event("fee", "Transaksi macet, bot menaikkan priority fee sebentar")
+                await asyncio.sleep(0.6)
+        raise RuntimeError(last_err)
+    finally:
+        INFLIGHT.pop(lock_key, None)
+
+
+async def _build_unsigned_for(pubkey: str, action: str, mint: str, amount: Any, denom_sol: bool,
+                              slippage: float, priority_fee: float, prefer_jupiter: bool = False) -> bytes:
+    info = bot.tokens.get(mint, {})
+    graduated = bool(info.get("complete"))
+    order = swap_source_order(graduated, prefer_jupiter or action == "sell" and graduated)
+    last_err = "no swap source"
+    for src in order:
+        try:
+            if src == "pumpportal":
+                return await asyncio.to_thread(_build_pumpportal, pubkey, action, mint, amount, denom_sol,
+                                               slippage, priority_fee, "auto")
+            if isinstance(amount, str) and str(amount).endswith("%"):
+                pct = float(str(amount).strip().rstrip("%"))
+                bal = await _rpc("getTokenAccountsByOwner",
+                                 [pubkey, {"mint": mint}, {"encoding": "jsonParsed", "commitment": "confirmed"}])
+                raw_total = sum(int(a["account"]["data"]["parsed"]["info"]["tokenAmount"]["amount"])
+                                for a in (bal or {}).get("value", []))
+                amount_raw = int(raw_total * max(0.0, min(100.0, pct)) / 100.0)
+            elif denom_sol:
+                amount_raw = int(float(amount) * LAMPORTS)
+            else:
+                amount_raw = int(float(amount) * TOKEN_DECIMALS)
+            if amount_raw <= 0:
+                raise RuntimeError("token balance is zero")
+            j = await asyncio.to_thread(_build_jupiter, pubkey, action, mint, amount_raw, slippage, priority_fee)
+            impact = float((j.get("quote") or {}).get("priceImpactPct") or 0)
+            if impact > 8.0:
+                raise RuntimeError("price impact too high")
+            return j["tx"]
+        except Exception as e:
+            last_err = f"{src}: {str(e)[:160]}"
+    raise RuntimeError(last_err)
+
+
+async def _auto_sell(mint: str, pct: float, reason: str) -> None:
+    if mint not in auto.positions:
+        return
+    pos = auto.positions[mint]
+    proceeds = float(pos["entry_sol"]) * (1.0 + float(pos.get("pnl_pct") or 0) / 100.0) * (pct / 100.0)
+    if auto.execution_mode == "sim":
+        auto.close_position(mint, proceeds, reason, pct)
+        auto.record_trade("sell", mint, str(pos.get("symbol") or "?"), "", proceeds, reason)
+        auto.event("tx", f"SIM jual ${pos.get('symbol')} tanpa transaksi on-chain")
+        persist_auto()
+        return
+    pk = burner_pubkey()
+    if not pk:
+        return
+    sig = await _execute_swap("sell", mint, f"{pct:g}%", False)
+    auto.close_position(mint, proceeds, reason, pct)
+    try:
+        await reconcile_auto_positions()
+    except Exception:
+        pass
+    auto.record_trade("sell", mint, str(pos.get("symbol") or "?"), sig, proceeds, reason)
+    auto.event("tx", f"sold via {sig[:8]}…")
+    persist_auto()
+
+
+async def reconcile_auto_positions() -> None:
+    pk = burner_pubkey()
+    if not pk:
+        return
+    try:
+        accounts = await _wallet_token_accounts(pk)
+        sol = await _burner_sol()
+    except Exception:
+        return
+    held = {a["mint"]: float(a.get("amount") or 0) for a in accounts}
+    before = set(auto.positions)
+    stats = auto.reconcile_holdings(held, sol)
+    for mint in auto.positions:
+        if mint in before:
+            continue
+        local = bot.tokens.get(mint) or {}
+        price = float(local.get("price_sol") or 0) or 0.0
+        auto.positions[mint]["symbol"] = ((local.get("row") or {}).get("symbol") or mint[:4])
+        auto.positions[mint]["entry_price"] = price or 1e-12
+        auto.positions[mint]["live_price"] = price
+        auto.positions[mint]["peak_price"] = price
+        auto.event("sync", f"Reconciled on-chain position {mint[:4]}…")
+    if stats["removed"]:
+        auto.event("sync", f"Removed {stats['removed']} closed or dust position(s)")
+
+
+async def auto_engine_loop() -> None:
+    while True:
+        await asyncio.sleep(2.0)
+        try:
+            auto.roll_day()
+            auto.last_heartbeat = time.time()
+            if auto.execution_mode == "live" and int(auto.last_heartbeat) % 30 < 2:
+                await reconcile_auto_positions()
+            persist_auto()
+            # Always manage exits, even when buys are paused.
+            for mint, pos in list(auto.positions.items()):
+                info = bot.tokens.get(mint)
+                price = float((info or {}).get("price_sol") or pos.get("live_price") or 0)
+                if price > 0:
+                    auto.mark_price(mint, price)
+                row = (info or {}).get("row") or {}
+                buys = float(row.get("buys") or 0)
+                sells = float(row.get("sells") or 0)
+                pos["exit_flags"] = {
+                    "dev_sold": bool(row.get("dev_sold")),
+                    "sell_cascade": bool(row.get("sell_cascade")),
+                    "sell_spike": sells >= 4 and sells > buys,
+                    "healthy_runner": int(row.get("unique_buyers") or 0) >= 4 and buys >= sells * 1.3,
+                }
+                signal = auto.exit_signal(mint)
+                if signal and (auto.execution_mode == "sim" or secrets_ready()):
+                    try:
+                        await _auto_sell(mint, float(signal["pct"]), str(signal["reason"]))
+                    except Exception as e:
+                        auto.last_error = type(e).__name__
+                        auto.event("error", f"exit failed for ${pos.get('symbol')}: {type(e).__name__}")
+            if auto.execution_mode == "sim":
+                sol = auto.sim_balance
+            else:
+                sol = await _burner_sol() if secrets_ready() else 0.0
+            auto.refresh_autopilot(sol, feed_rug_ratio())
+            auto.mark_equity()
+            if auto.execution_mode == "live" and auto.running and secrets_ready():
+                await maybe_skim_profit(sol)
+            if not auto.running:
+                continue
+            if bot.feed_source != FEED_LIVE or not bot.feed_live:
+                continue
+            if auto.execution_mode == "live" and not secrets_ready():
+                continue
+            block = auto.buy_block(sol)
+            if block:
+                continue
+            # Confirmation / momentum scan over current PASSED tokens.
+            candidates = []
+            async with bot.lock:
+                for mint in list(bot.order)[:120]:
+                    info = bot.tokens.get(mint)
+                    if not info:
+                        continue
+                    row = dict(info["row"])
+                    row["bonding_pct"] = info.get("bonding_pct", row.get("bonding_pct") or 0)
+                    row["creator"] = row.get("creator") or getattr(info.get("ti"), "creator", "")
+                    row["top10_holder_pct"] = row.get("top10_holder_pct")
+                    row["trade_samples"] = row.get("trade_samples") or 0
+                    row["buys"] = row.get("buys") or 0
+                    row["sells"] = row.get("sells") or 0
+                    row["unique_buyers"] = row.get("unique_buyers") or 0
+                    row["buyer_growth"] = row.get("buyer_growth") or 0
+                    row["dev_sold"] = bool(row.get("dev_sold"))
+                    row["goplus"] = info.get("goplus") or {}
+                    row["copycat"] = bool(row.get("duplicate") or row.get("copycat"))
+                    row["price_hist"] = [p[1] for p in (info.get("hist") or [])[-8:]]
+                    auto.tokens_seen += 1
+                    price = float(info.get("price_sol") or 0)
+                    mcap = float(info.get("mcap_sol") or 0)
+                    if row.get("verdict") == "PASSED" and price > 0:
+                        auto.note_candidate(mint, row, price, mcap)
+                        reason = auto.entry_ready(mint, row, price, mcap)
+                        if reason is None:
+                            candidates.append((mint, row, price))
+                        else:
+                            auto.note_skip(mint, str(row.get("symbol") or "?"), reason)
+            if not candidates:
+                continue
+            mint, row, price = candidates[0]
+            amount = auto.conviction_size(float(auto.config["buy_amount_sol"]), row)
+            if amount > float(auto.config["buy_amount_ceiling_sol"]):
+                amount = float(auto.config["buy_amount_ceiling_sol"])
+            if amount < 0.005:
+                continue
+            safety = token_safety_block(mint, row)
+            if safety:
+                auto.note_skip(mint, str(row.get("symbol") or "?"), safety)
+                continue
+            if auto.execution_mode == "sim":
+                auto.apply_sim_buy(amount, mint)
+                auto.record_fill(0.0, float(auto.config.get("slippage_pct") or 4.0), float(auto.config.get("slippage_pct") or 4.0) * 0.5)
+                auto.open_position(mint, str(row.get("symbol") or "?"), amount, price, 0.0, str(row.get("creator") or ""))
+                auto.positions[mint]["entry_score"] = float(row.get("score") or 0)
+                auto.positions[mint]["score"] = float(row.get("score") or 0)
+                auto.record_trade("buy", mint, str(row.get("symbol") or "?"), "", amount, "sim entry")
+                auto.event("tx", f"SIM beli ${row.get('symbol')} {amount:.4f} SOL, fee dan slippage sudah dipotong")
+            else:
+                amount = min(amount, float(auto.config.get("buy_amount_ceiling_sol") or 0.08), 0.08)
+                if sol - amount < 0.015:
+                    continue
+                try:
+                    held_now = await _wallet_token_accounts(burner_pubkey() or "")
+                    if any(a.get("mint") == mint and float(a.get("amount") or 0) >= 1 for a in held_now):
+                        auto.event("sync", f"Skip buy ${row.get('symbol')}: burner already holds this mint")
+                        continue
+                except Exception:
+                    pass
+                quote_block = await pretrade_quote_ok(mint, amount, float(auto.config.get("slippage_pct") or 4.0))
+                if quote_block:
+                    auto.note_skip(mint, str(row.get("symbol") or "?"), quote_block)
+                    continue
+                t0 = time.time()
+                expected_px = float(price or 0)
+                sig = await _execute_swap("buy", mint, amount, True)
+                latency_ms = (time.time() - t0) * 1000.0
+                live_px = float((bot.tokens.get(mint) or {}).get("price_sol") or expected_px or 0)
+                actual_slip = abs(live_px / expected_px - 1.0) * 100.0 if expected_px > 0 and live_px > 0 else 0.0
+                auto.record_fill(latency_ms, float(auto.config.get("slippage_pct") or 4.0), actual_slip)
+                auto.open_position(mint, str(row.get("symbol") or "?"), amount, price, 0.0, str(row.get("creator") or ""))
+                auto.record_trade("buy", mint, str(row.get("symbol") or "?"), sig, amount, "entry")
+                auto.event("tx", f"bought via {sig[:8]}…")
+                try:
+                    await reconcile_auto_positions()
+                except Exception:
+                    pass
+            persist_auto()
+        except Exception as e:
+            auto.last_error = type(e).__name__
+            log.debug("auto engine error %s", type(e).__name__)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     bot.event("feed", "ApexPump started (SIM paper trading; Phantom swaps are signed only in Phantom)")
+    try:
+        payload = None
+        last_err = None
+        for _ in range(5):
+            try:
+                payload = load_state()
+                last_err = None
+                break
+            except Exception as e:
+                last_err = e
+                await asyncio.sleep(1.0)
+        if last_err is not None:
+            raise last_err
+        auto.restore(payload)
+        for url, parse in (
+            ("https://api.coinbase.com/v2/prices/SOL-USD/spot", lambda d: float(d["data"]["amount"])),
+            ("https://api.coingecko.com/api/v3/simple/price?ids=solana&vs_currencies=usd", lambda d: float(d["solana"]["usd"])),
+            ("https://api.binance.com/api/v3/ticker/price?symbol=SOLUSDT", lambda d: float(d["price"])),
+        ):
+            try:
+                px = parse(await asyncio.to_thread(_http_json, url, None, 4.0))
+                if 5.0 <= px <= 2000.0:
+                    bot.sol_usd = px
+                    bot.sol_usd_source = url.split("/")[2]
+                    break
+            except Exception:
+                continue
+        try:
+            fx = await asyncio.to_thread(_http_json, "https://open.er-api.com/v6/latest/USD", None, 4.0)
+            rate = float((fx.get("rates") or {}).get("IDR") or 0)
+            if 10000 <= rate <= 25000:
+                bot.usd_idr = rate
+                bot.usd_idr_source = "open.er-api.com"
+        except Exception:
+            pass
+        if auto.rebase_sim_bankroll(sim_start_sol(bot.sol_usd, bot.usd_idr)):
+            auto.event("ctrl", "SIM sekarang memakai saldo Rp 83.000.000")
+        if isinstance(payload, dict):
+            bot.paper.import_state(payload.get("paper_state"))
+            bot.filters.import_stats(payload.get("filter_stats"))
+            if payload.get("session_started"):
+                bot.session_started = float(payload.get("session_started") or bot.session_started)
+            if "session_running" in payload:
+                bot.session_running = bool(payload.get("session_running"))
+        if auto.execution_mode == "live":
+            await reconcile_auto_positions()
+        auto.roll_day()
+        loss_breached = auto.daily_loss_sol >= float(auto.config["daily_loss_limit_sol"])
+        can_run = auto.execution_mode == "sim" or secrets_ready()
+        if auto.desired_running and can_run:
+            auto.running = True
+            if not auto.started_at:
+                auto.started_at = time.time()
+            if loss_breached:
+                auto.pause_reason = "daily loss limit reached"
+                auto.event("ctrl", "AUTO-PILOT resumed; new entries stay paused until the next UTC+7 day")
+            else:
+                auto.event("ctrl", "AUTO-PILOT resumed after server start")
+        persist_auto()
+    except Exception as e:
+        auto.last_error = type(e).__name__
+        log.warning("auto restore failed: %s", type(e).__name__)
     bot.tasks = [
         asyncio.create_task(live_feed_loop()),
+        asyncio.create_task(live_http_fallback_loop()),
         asyncio.create_task(rpc_poll_loop()),
         asyncio.create_task(sol_price_loop()),
         asyncio.create_task(goplus_worker()),
+        asyncio.create_task(holder_worker()),
+        asyncio.create_task(auto_engine_loop()),
         asyncio.create_task(maintenance_loop()),
         asyncio.create_task(broadcast_loop()),
     ]
@@ -907,13 +1813,27 @@ async def lifespan(app: FastAPI):
     await asyncio.gather(*bot.tasks, return_exceptions=True)
 
 
-app = FastAPI(title="ApexPump - Solana Phantom Mobile PWA", version=APP_VERSION, lifespan=lifespan)
+app = FastAPI(
+    title="ApexPump - Solana Phantom Mobile PWA",
+    version=APP_VERSION,
+    lifespan=lifespan,
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None,
+)
 
 
 # ------------------------------------------------------------------ static / PWA
 @app.get("/")
 async def index():
-    return FileResponse(STATIC_DIR / "index.html", headers={"Cache-Control": "no-cache"})
+    return FileResponse(
+        STATIC_DIR / "index.html",
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+            "Pragma": "no-cache",
+            "Expires": "0",
+        },
+    )
 
 
 @app.get("/manifest.json")
@@ -924,38 +1844,99 @@ async def manifest_root():
 @app.get("/sw.js")
 async def sw_root():
     return FileResponse(STATIC_DIR / "sw.js", media_type="application/javascript",
-                        headers={"Cache-Control": "no-cache", "Service-Worker-Allowed": "/"})
+                        headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+                                 "Service-Worker-Allowed": "/"})
 
 
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 
-# ------------------------------------------------------------------ state & controls
-@app.get("/api/state")
-async def api_state():
-    async with bot.lock:
-        return JSONResponse(bot.state())
+# ------------------------------------------------------------------ auth / rate limits
+nonces = NonceStore()
+limiter = RateLimiter()
 
 
-@app.get("/api/health")
-async def api_health():
-    return {"ok": True, "app": "ApexPump", "version": APP_VERSION, "feed_source": bot.feed_source}
+def _client_ip(request: Request) -> str:
+    forwarded = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+    if forwarded:
+        return forwarded[:64]
+    return (request.client.host if request.client else "unknown")[:64]
 
 
-@app.post("/api/start")
-async def api_start():
-    bot.paper.running = True
-    bot.session_running = True
-    bot.event("ctrl", "Session STARTED")
-    return {"ok": True, "running": True, "halted_reason": bot.paper.halted_reason}
+def _cookie_secure(request: Request) -> bool:
+    host = (request.headers.get("host") or "").split(":")[0].lower()
+    if host in ("localhost", "127.0.0.1"):
+        return False
+    proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "").lower()
+    return proto == "https" or host.endswith(".grok.bot")
 
 
-@app.post("/api/pause")
-async def api_pause():
-    bot.paper.running = False
-    bot.session_running = False
-    bot.event("ctrl", "Session PAUSED (open SIM positions still managed)")
-    return {"ok": True, "running": False}
+def _request_session_token(request: Request) -> str:
+    auth = (request.headers.get("authorization") or "").strip()
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    header = (request.headers.get("x-apex-session") or "").strip()
+    if header:
+        return header
+    return (request.cookies.get(COOKIE_NAME) or "").strip()
+
+
+def _session_wallet(request: Request) -> Optional[str]:
+    token = _request_session_token(request)
+    pubkey = None
+    try:
+        import auth_store
+        pubkey = auth_store.read_session(token)
+    except Exception:
+        pubkey = None
+    if not pubkey:
+        pubkey = read_session_cookie(token)
+    if pubkey and valid_pubkey(pubkey):
+        return pubkey
+    return None
+
+
+def _unauthorized() -> JSONResponse:
+    return JSONResponse({"ok": False, "error": "sign in with Phantom required"}, status_code=401)
+
+
+def _too_many() -> JSONResponse:
+    return JSONResponse({"ok": False, "error": "rate limit exceeded"}, status_code=429)
+
+
+def _require_wallet(request: Request) -> Optional[str]:
+    return _session_wallet(request)
+
+
+def _forbidden_owner() -> JSONResponse:
+    return JSONResponse({"ok": False, "error": "owner wallet required"}, status_code=403)
+
+
+def _require_owner(request: Request) -> Tuple[Optional[str], Optional[JSONResponse]]:
+    wallet = _require_wallet(request)
+    if not wallet:
+        return None, _unauthorized()
+    owner = owner_wallet()
+    if not owner or wallet != owner:
+        return None, _forbidden_owner()
+    return wallet, None
+
+
+def _check_rate(request: Request, bucket: str, ip_limit: int, sess_limit: int, window: float = 60.0) -> Optional[JSONResponse]:
+    ip = _client_ip(request)
+    if not limiter.allow(f"ip:{bucket}:{ip}", ip_limit, window):
+        return _too_many()
+    wallet = _session_wallet(request)
+    if wallet and not limiter.allow(f"sess:{bucket}:{wallet}", sess_limit, window):
+        return _too_many()
+    return None
+
+
+def _csrf_ok(request: Request) -> bool:
+    site = (request.headers.get("sec-fetch-site") or "").lower()
+    if site in ("same-origin", "none", ""):
+        return True
+    return False
 
 
 async def _json_body(request: Request) -> Dict[str, Any]:
@@ -966,65 +1947,348 @@ async def _json_body(request: Request) -> Dict[str, Any]:
         return {}
 
 
-@app.post("/api/reset")
-async def api_reset(request: Request):
-    body = await _json_body(request)
+def preflight_status() -> Dict[str, Any]:
+    ready = readiness_score(auto.ledgers["sim"])
+    feed_ok = bool(bot.feed_live and bot.feed_source == FEED_LIVE)
+    rpc_ok = bool(RPC_OK or (LAST_RPC_OK and time.time() - LAST_RPC_OK < 180))
+    gas_ok = True
+    if auto.execution_mode == "live":
+        gas_ok = bool(secrets_ready() and float(auto.last_balance or 0) >= 0.015)
+    elif secrets_ready():
+        gas_ok = float(auto.last_balance or 0) >= 0.015 or auto.execution_mode == "sim"
+    track_ok = bool(
+        int(ready.get("trades") or 0) >= 20
+        and float(ready.get("net_pnl_sol") or 0) > 0
+        and float(ready.get("profit_factor") or 0) >= 1.2
+        and float(ready.get("max_drawdown_pct") or 0) <= 20
+    )
+    firewall_ok = True
+    execution_ok = float(getattr(auto, "avg_actual_slippage_pct", 0) or 0) <= 8.0
+    checks = {
+        "feed_ok": feed_ok,
+        "rpc_ok": rpc_ok,
+        "gas_ok": gas_ok,
+        "track_record_ok": track_ok,
+        "firewall_ok": firewall_ok,
+        "execution_ok": execution_ok,
+    }
+    return {
+        **checks,
+        "ok": all(checks.values()),
+        "execution_mode": auto.execution_mode,
+        "items": [
+            {"name": "Live Feed OK", "ok": feed_ok},
+            {"name": "RPC & Quote Route OK", "ok": rpc_ok},
+            {"name": "Burner Wallet & Gas Reserve OK", "ok": gas_ok},
+            {"name": "SIM Track Record Gate", "ok": track_ok},
+            {"name": "Risk Firewall Active", "ok": firewall_ok},
+            {"name": "Fill Slippage OK", "ok": execution_ok},
+        ],
+    }
+
+
+# ------------------------------------------------------------------ state & controls
+@app.get("/api/state")
+async def api_state(request: Request):
+    wallet = _session_wallet(request)
     async with bot.lock:
-        if isinstance(body.get("paper"), dict):
-            bot.paper.s.update(body["paper"])
-        bot.paper.reset()
+        if wallet:
+            bot.wallet(wallet)
+        return JSONResponse(bot.state(wallet))
+
+
+@app.get("/api/health")
+async def api_health():
+    if not (RPC_OK and LAST_RPC_OK and time.time() - LAST_RPC_OK < 60):
+        try:
+            await _rpc("getHealth", [], 3.0)
+        except Exception:
+            pass
+    return {
+        "ok": True,
+        "app": "ApexPump",
+        "version": APP_VERSION,
+        "feed_source": bot.feed_source,
+        "feed_live": bool(bot.feed_live),
+        "readiness": (auto.snapshot().get("readiness") or {}).get("label"),
+        "preflight_ok": bool(preflight_status().get("ok")),
+        "preflight": preflight_status(),
+        "auto_running": bool(auto.running),
+        "desired_running": bool(auto.desired_running),
+        "execution_mode": auto.execution_mode,
+        "sim_trades": int(auto.sim_trade_count()),
+        "sim_balance_idr": round(sol_to_idr(_sim_equity_sol(), bot.sol_usd, bot.usd_idr), 0),
+        "sim_currency": "IDR",
+        "persist_ok": bool(PERSIST_OK),
+        "uptime_s": int(time.time() - SERVER_STARTED),
+    }
+
+
+@app.get("/healthz")
+async def healthz():
+    return {"ok": True, "auto_running": bool(auto.running), "uptime_s": int(time.time() - SERVER_STARTED)}
+
+
+SNS_CACHE: Dict[str, Dict[str, Any]] = {}
+
+
+def lookup_sns_name(pubkey: str) -> str:
+    cached = SNS_CACHE.get(pubkey)
+    if cached and time.time() - float(cached.get("t") or 0) < 3600:
+        return str(cached.get("name") or "")
+    name = ""
+    for url in (
+        f"https://sns-sdk-proxy.bonfida.workers.dev/favorite-domain/{pubkey}",
+        f"https://sns-api.bonfida.com/v2/user/fav-domain/{pubkey}",
+    ):
+        try:
+            data = _http(url, None, 4.0)
+            if isinstance(data, dict):
+                raw = data.get("result") or data.get("domain") or data.get("favorite") or ""
+                if isinstance(raw, dict):
+                    raw = raw.get("domain") or raw.get("name") or ""
+                name = str(raw or "").strip()
+                if name and not name.endswith(".sol"):
+                    name += ".sol"
+                if name:
+                    break
+        except Exception:
+            continue
+    SNS_CACHE[pubkey] = {"t": time.time(), "name": name}
+    return name
+
+
+@app.get("/api/sns/{pubkey}")
+async def api_sns(pubkey: str, request: Request):
+    limited = _check_rate(request, "sns", 20, 12)
+    if limited:
+        return limited
+    if not valid_pubkey(pubkey):
+        return JSONResponse({"ok": False, "error": "invalid public key"}, status_code=400)
+    name = await asyncio.to_thread(lookup_sns_name, pubkey)
+    return {"ok": True, "name": name, "short": _short_wallet(pubkey)}
+
+
+@app.post("/api/profile/label")
+async def api_profile_label(request: Request):
+    wallet, err = _require_owner(request)
+    if err:
+        return err
+    limited = _check_rate(request, "auto", 10, 6)
+    if limited:
+        return limited
+    if not _csrf_ok(request):
+        return JSONResponse({"ok": False, "error": "cross-site request blocked"}, status_code=403)
+    body = await _json_body(request)
+    label = re.sub(r"[<>]", "", str(body.get("label") or "")).strip()[:32]
+    auto.owner_label = label
+    persist_auto()
+    return {"ok": True, "label": auto.owner_label}
+
+
+@app.get("/api/auth/me")
+async def api_auth_me(request: Request):
+    wallet = _session_wallet(request)
+    if not wallet:
+        return {"ok": True, "authenticated": False}
+    return {"ok": True, "authenticated": True, "publicKey": wallet}
+
+
+@app.post("/api/auth/nonce")
+async def api_auth_nonce(request: Request):
+    limited = _check_rate(request, "auth", 8, 8)
+    if limited:
+        return limited
+    if not _csrf_ok(request):
+        return JSONResponse({"ok": False, "error": "cross-site request blocked"}, status_code=403)
+    body = await _json_body(request)
+    pubkey = body.get("publicKey")
+    if not valid_pubkey(pubkey):
+        return JSONResponse({"ok": False, "error": "invalid Phantom public key"}, status_code=400)
+    nonce, message, issued = nonces.issue(pubkey)
+    return {"ok": True, "nonce": nonce, "message": message, "issuedAt": issued}
+
+
+@app.post("/api/auth/verify")
+async def api_auth_verify(request: Request):
+    limited = _check_rate(request, "auth", 8, 8)
+    if limited:
+        return limited
+    if not _csrf_ok(request):
+        return JSONResponse({"ok": False, "error": "cross-site request blocked"}, status_code=403)
+    body = await _json_body(request)
+    for forbidden in ("privateKey", "secretKey", "seed", "seedPhrase", "mnemonic", "private_key"):
+        if forbidden in body:
+            return JSONResponse({"ok": False, "error": "This app never accepts private keys or seed phrases."},
+                                status_code=400)
+    pubkey = body.get("publicKey")
+    nonce = str(body.get("nonce") or "")
+    signature = decode_signature(str(body.get("signature") or ""))
+    if not valid_pubkey(pubkey) or not nonce or signature is None:
+        return JSONResponse({"ok": False, "error": "invalid sign-in payload"}, status_code=400)
+    message = nonces.consume(pubkey, nonce)
+    if not message or not verify_ed25519(pubkey, message.encode("utf-8"), signature):
+        return JSONResponse({"ok": False, "error": "wallet signature rejected"}, status_code=401)
+    async with bot.lock:
+        bot.wallet(pubkey)
+    token = secrets.token_urlsafe(32)
+    exp = time.time() + 14 * 24 * 3600
+    try:
+        import auth_store
+        auth_store.save_session(token, pubkey, exp)
+    except Exception as e:
+        log.warning("session persist failed: %s", type(e).__name__)
+        token = mint_session_cookie(pubkey)
+    resp = JSONResponse({"ok": True, "authenticated": True, "publicKey": pubkey, "sessionToken": token})
+    resp.set_cookie(
+        COOKIE_NAME, token, httponly=True, secure=True if _cookie_secure(request) else False,
+        samesite="lax", max_age=14 * 24 * 3600, path="/",
+    )
+    return resp
+
+
+@app.post("/api/auth/logout")
+async def api_auth_logout(request: Request):
+    token = _request_session_token(request)
+    try:
+        import auth_store
+        auth_store.delete_session(token)
+    except Exception:
+        pass
+    resp = JSONResponse({"ok": True, "authenticated": False})
+    resp.delete_cookie(COOKIE_NAME, path="/")
+    return resp
+
+
+@app.post("/api/start")
+async def api_start(request: Request):
+    wallet = _require_wallet(request)
+    if not wallet:
+        limited = _check_rate(request, "ctrl", 12, 8)
+        if limited:
+            return limited
         bot.paper.running = True
         bot.session_running = True
-        bot.session_started = time.time()
-        bot.filters.reset_stats()
-        bot.order.clear()
-        bot.watch.clear()
-        for info in bot.tokens.values():
-            info["row"]["action"] = ""
-            info["row"]["sim_result"] = None
-        bot.phantom_log.clear()
-    bot.event("ctrl", "Session RESET")
-    return {"ok": True, "summary": bot.summary()}
+        if not bot.session_started:
+            bot.session_started = time.time()
+        bot.event("ctrl", "SIM monitor STARTED")
+        persist_auto()
+        return {"ok": True, "running": True, "mode": "sim"}
+    limited = _check_rate(request, "ctrl", 30, 20)
+    if limited:
+        return limited
+    sess = bot.wallet(wallet)
+    sess.paper.running = True
+    sess.session_running = True
+    sess.event("ctrl", "Session STARTED")
+    return {"ok": True, "running": True, "halted_reason": sess.paper.halted_reason}
+
+
+@app.post("/api/pause")
+async def api_pause(request: Request):
+    wallet = _require_wallet(request)
+    if not wallet:
+        limited = _check_rate(request, "ctrl", 12, 8)
+        if limited:
+            return limited
+        bot.paper.running = False
+        bot.session_running = False
+        bot.event("ctrl", "SIM monitor PAUSED")
+        persist_auto()
+        return {"ok": True, "running": False, "mode": "sim"}
+    limited = _check_rate(request, "ctrl", 30, 20)
+    if limited:
+        return limited
+    sess = bot.wallet(wallet)
+    sess.paper.running = False
+    sess.session_running = False
+    sess.event("ctrl", "Session PAUSED (open SIM positions still managed)")
+    return {"ok": True, "running": False}
+
+
+@app.post("/api/reset")
+async def api_reset(request: Request):
+    wallet = _require_wallet(request)
+    if not wallet:
+        return _unauthorized()
+    limited = _check_rate(request, "ctrl", 20, 10)
+    if limited:
+        return limited
+    body = await _json_body(request)
+    async with bot.lock:
+        sess = bot.wallet(wallet)
+        if isinstance(body.get("paper"), dict):
+            sess.paper.s.update(body["paper"])
+        sess.paper.reset()
+        sess.paper.running = True
+        sess.session_running = True
+        sess.session_started = time.time()
+        sess.filters.reset_stats()
+        sess.phantom_log.clear()
+        sess.event("ctrl", "Session RESET")
+        summary = bot.summary(wallet)
+    return {"ok": True, "summary": summary}
 
 
 @app.get("/api/summary")
-async def api_summary():
+async def api_summary(request: Request):
+    wallet = _require_wallet(request)
+    if not wallet:
+        return _unauthorized()
     async with bot.lock:
-        return {"ok": True, **bot.summary()}
+        return {"ok": True, **bot.summary(wallet)}
 
 
 @app.post("/api/stop")
-async def api_stop():
+async def api_stop(request: Request):
+    wallet = _require_wallet(request)
+    if not wallet:
+        return _unauthorized()
+    limited = _check_rate(request, "ctrl", 20, 10)
+    if limited:
+        return limited
     async with bot.lock:
-        bot.paper.running = False
-        bot.session_running = False
-        for tr in bot.paper.close_all("Session Stopped"):
-            bot.on_closed(tr)
-        s = bot.summary()
-    bot.event("ctrl", "Session STOPPED")
+        sess = bot.wallet(wallet)
+        sess.paper.running = False
+        sess.session_running = False
+        for tr in sess.paper.close_all("Session Stopped"):
+            bot.on_closed(tr, sess)
+        s = bot.summary(wallet)
+    sess.event("ctrl", "Session STOPPED")
     return {"ok": True, **s}
 
 
 @app.post("/api/close_all")
-async def api_close_all():
+async def api_close_all(request: Request):
+    wallet = _require_wallet(request)
+    if not wallet:
+        return _unauthorized()
+    limited = _check_rate(request, "ctrl", 20, 10)
+    if limited:
+        return limited
     async with bot.lock:
-        closed = bot.paper.close_all("Manual Close")
+        sess = bot.wallet(wallet)
+        closed = sess.paper.close_all("Manual Close")
         for tr in closed:
-            bot.on_closed(tr)
+            bot.on_closed(tr, sess)
     return {"ok": True, "closed": len(closed)}
 
 
 @app.get("/api/token/{mint}")
-async def api_token(mint: str):
+async def api_token(mint: str, request: Request):
+    wallet = _session_wallet(request)
     async with bot.lock:
-        v = bot.token_view(mint)
+        v = bot.token_view(mint, wallet)
         if v is None:
             return JSONResponse({"ok": False, "error": "token not found (may have expired)"}, status_code=404)
         return {"ok": True, "token": v}
 
 
 @app.post("/api/active/{mint}")
-async def api_active(mint: str):
+async def api_active(mint: str, request: Request):
+    wallet = _require_wallet(request)
+    if not wallet:
+        return _unauthorized()
     async with bot.lock:
         if mint not in bot.tokens:
             return JSONResponse({"ok": False, "error": "token not found"}, status_code=404)
@@ -1032,39 +2296,47 @@ async def api_active(mint: str):
         info = bot.tokens[mint]
         if bot.feed_source == FEED_LIVE and info.get("bonding_curve_key") and mint not in bot.watch:
             bot.watch[mint] = {"curve": info["bonding_curve_key"], "until": time.time() + 300, "kind": "view"}
-        return {"ok": True, "token": bot.token_view(mint)}
+        return {"ok": True, "token": bot.token_view(mint, wallet)}
 
 
 @app.post("/api/settings")
 async def api_settings(request: Request):
+    wallet = _require_wallet(request)
+    if not wallet:
+        return _unauthorized()
+    limited = _check_rate(request, "ctrl", 20, 10)
+    if limited:
+        return limited
     body = await _json_body(request)
     try:
         async with bot.lock:
+            sess = bot.wallet(wallet)
             f = body.get("filters") if isinstance(body.get("filters"), dict) else body
-            applied_f = bot.filters.s.update(f if isinstance(f, dict) else {})
-            applied_p = bot.paper.s.update(body.get("paper") if isinstance(body.get("paper"), dict) else {})
-            for mint, info in bot.tokens.items():
-                if info["row"]["verdict"] == "WAITING":
-                    bot._reevaluate(mint)
+            applied_f = sess.filters.s.update(f if isinstance(f, dict) else {})
+            applied_p = sess.paper.s.update(body.get("paper") if isinstance(body.get("paper"), dict) else {})
+            sess.event("ctrl", "Settings updated")
+            filters = sess.filters.s.to_dict()
+            paper = sess.paper.s.to_dict()
     except (TypeError, ValueError) as e:
         return JSONResponse({"ok": False, "error": f"invalid value: {e}"}, status_code=400)
-    bot.event("ctrl", "Settings updated")
-    return {"ok": True, "filters": bot.filters.s.to_dict(), "paper": bot.paper.s.to_dict(),
+    return {"ok": True, "filters": filters, "paper": paper,
             "applied": {"filters": applied_f, "paper": applied_p}}
 
 
 # ------------------------------------------------------------------ Phantom (non-custodial helpers)
 async def rpc_call(method: str, params: list, timeout: float = 8.0) -> Any:
-    res = await asyncio.to_thread(_http_json, SOLANA_RPC_URL,
-                                  {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}, timeout)
-    if "error" in res:
-        raise RuntimeError(str(res["error"])[:200])
-    return res.get("result")
+    return await _rpc(method, params, timeout)
 
 
 @app.get("/api/phantom/balance/{pubkey}")
-async def api_phantom_balance(pubkey: str):
-    if not valid_pubkey(pubkey):
+async def api_phantom_balance(pubkey: str, request: Request):
+    wallet = _require_wallet(request)
+    if not wallet:
+        return _unauthorized()
+    limited = _check_rate(request, "balance", 20, 15)
+    if limited:
+        return limited
+    if not valid_pubkey(pubkey) or pubkey != wallet:
         return JSONResponse({"ok": False, "error": "invalid Solana public key"}, status_code=400)
     try:
         r = await rpc_call("getBalance", [pubkey, {"commitment": "confirmed"}])
@@ -1078,8 +2350,14 @@ async def api_phantom_balance(pubkey: str):
 
 
 @app.get("/api/phantom/token-balance/{pubkey}/{mint}")
-async def api_phantom_token_balance(pubkey: str, mint: str):
-    if not valid_pubkey(pubkey) or not valid_pubkey(mint):
+async def api_phantom_token_balance(pubkey: str, mint: str, request: Request):
+    wallet = _require_wallet(request)
+    if not wallet:
+        return _unauthorized()
+    limited = _check_rate(request, "balance", 20, 15)
+    if limited:
+        return limited
+    if not valid_pubkey(pubkey) or pubkey != wallet or not valid_pubkey(mint):
         return JSONResponse({"ok": False, "error": "invalid public key or mint"}, status_code=400)
     try:
         r = await rpc_call("getTokenAccountsByOwner",
@@ -1148,6 +2426,14 @@ def _build_jupiter(pubkey: str, action: str, mint: str, amount_raw: int, slippag
 @app.post("/api/phantom/build-swap")
 async def api_build_swap(request: Request):
     """Build an UNSIGNED swap transaction for the connected Phantom wallet. Nothing is signed or sent here."""
+    wallet = _require_wallet(request)
+    if not wallet:
+        return _unauthorized()
+    limited = _check_rate(request, "swap", 6, 4)
+    if limited:
+        return limited
+    if not _csrf_ok(request):
+        return JSONResponse({"ok": False, "error": "cross-site request blocked"}, status_code=403)
     body = await _json_body(request)
     for forbidden in ("privateKey", "secretKey", "seed", "seedPhrase", "mnemonic", "private_key"):
         if forbidden in body:
@@ -1156,7 +2442,7 @@ async def api_build_swap(request: Request):
     pubkey = body.get("publicKey")
     mint = body.get("mint")
     action = str(body.get("action", "buy")).lower()
-    if not valid_pubkey(pubkey):
+    if not valid_pubkey(pubkey) or pubkey != wallet:
         return JSONResponse({"ok": False, "error": "invalid Phantom public key"}, status_code=400)
     if not valid_pubkey(mint) or str(mint).startswith("SIM"):
         return JSONResponse({"ok": False, "error": "invalid or simulated token mint - real swaps need a real pump.fun token"},
@@ -1186,6 +2472,24 @@ async def api_build_swap(request: Request):
             return JSONResponse({"ok": False, "error": "invalid amount"}, status_code=400)
         if amount <= 0 or (denom_sol and amount > 100):
             return JSONResponse({"ok": False, "error": "amount out of range"}, status_code=400)
+
+    sess = bot.wallet(wallet)
+    if action == "buy":
+        buy_sol = float(amount) if denom_sol else 0.0
+        if not denom_sol:
+            info_px = bot.tokens.get(mint) or {}
+            px = float(info_px.get("price_sol") or 0)
+            buy_sol = float(amount) * px if px > 0 else float(amount)
+        block = sess.live_buy_block(buy_sol)
+        if block:
+            return JSONResponse({"ok": False, "error": block, "sell_unlocked": True}, status_code=403)
+        slippage = float(sess.live_settings.get("slippage_pct") or slippage)
+        priority_fee = float(sess.live_settings.get("priority_fee_sol") or priority_fee)
+    else:
+        slippage = float(body.get("slippage", sess.live_settings.get("slippage_pct") or slippage))
+        priority_fee = float(body.get("priorityFee", sess.live_settings.get("priority_fee_sol") or priority_fee))
+        slippage = max(0.1, min(90.0, slippage))
+        priority_fee = max(0.0, min(0.05, priority_fee))
 
     errors: List[str] = []
     info = bot.tokens.get(mint, {})
@@ -1229,28 +2533,482 @@ async def api_build_swap(request: Request):
 
 @app.post("/api/phantom/log")
 async def api_phantom_log(request: Request):
+    wallet = _require_wallet(request)
+    if not wallet:
+        return _unauthorized()
+    limited = _check_rate(request, "log", 20, 15)
+    if limited:
+        return limited
     body = await _json_body(request)
     sig = str(body.get("signature", ""))[:100]
     if not sig:
         return JSONResponse({"ok": False, "error": "missing signature"}, status_code=400)
-    bot.phantom_log.append({"t": time.time(), "signature": sig, "action": str(body.get("action", ""))[:10],
-                            "mint": str(body.get("mint", ""))[:50], "symbol": str(body.get("symbol", ""))[:20]})
-    bot.phantom_log = bot.phantom_log[-100:]
+    sess = bot.wallet(wallet)
+    sess.phantom_log.append({"t": time.time(), "signature": sig, "action": str(body.get("action", ""))[:10],
+                             "mint": str(body.get("mint", ""))[:50], "symbol": str(body.get("symbol", ""))[:20]})
+    sess.phantom_log = sess.phantom_log[-100:]
     return {"ok": True}
 
 
 @app.get("/api/phantom/log")
-async def api_phantom_log_get():
-    return {"ok": True, "log": list(reversed(bot.phantom_log))}
+async def api_phantom_log_get(request: Request):
+    wallet = _require_wallet(request)
+    if not wallet:
+        return _unauthorized()
+    sess = bot.wallet(wallet)
+    return {"ok": True, "log": list(reversed(sess.phantom_log))}
+
+
+def _live_guard(request: Request, bucket: str, ip_limit: int, sess_limit: int) -> Tuple[Optional[str], Optional[JSONResponse]]:
+    wallet = _require_wallet(request)
+    if not wallet:
+        return None, _unauthorized()
+    limited = _check_rate(request, bucket, ip_limit, sess_limit)
+    if limited:
+        return None, limited
+    return wallet, None
+
+
+async def _wallet_token_accounts(pubkey: str) -> List[Dict[str, Any]]:
+    held: List[Dict[str, Any]] = []
+    for program in (TOKEN_PROGRAM, TOKEN_2022):
+        try:
+            res = await rpc_call("getTokenAccountsByOwner",
+                                 [pubkey, {"programId": program}, {"encoding": "jsonParsed", "commitment": "confirmed"}])
+            held.extend(parse_token_accounts(res))
+        except Exception:
+            continue
+    merged: Dict[str, Dict[str, Any]] = {}
+    for row in held:
+        mint = row["mint"]
+        if not mint or mint == SOL_MINT:
+            continue
+        cur = merged.get(mint)
+        if cur is None:
+            merged[mint] = dict(row)
+        else:
+            cur["amount"] = float(cur["amount"]) + float(row["amount"])
+            cur["raw"] = str(int(cur["raw"]) + int(row["raw"]))
+    return list(merged.values())
+
+
+@app.get("/api/live/portfolio")
+async def api_live_portfolio(request: Request):
+    wallet, err = _live_guard(request, "live", 12, 8)
+    if err:
+        return err
+    sess = bot.wallet(wallet)
+    sess.roll_live_day()
+    try:
+        bal = await rpc_call("getBalance", [wallet, {"commitment": "confirmed"}])
+        sol = int(bal["value"]) / LAMPORTS
+        accounts = await _wallet_token_accounts(wallet)
+    except Exception as e:
+        return JSONResponse({"ok": False, "error": f"RPC portfolio failed: {type(e).__name__}"}, status_code=502)
+    tokens = []
+    total_sol = sol
+    alerts = []
+    for acc in accounts:
+        mint = acc["mint"]
+        local = bot.tokens.get(mint)
+        price = await asyncio.to_thread(lookup_price, mint, bot.sol_usd, local)
+        px_sol = float(price.get("price_sol") or 0)
+        value_sol = float(acc["amount"]) * px_sol
+        total_sol += value_sol
+        basis = sess.cost_basis.get(mint) or {}
+        cost_sol = float(basis.get("cost_sol") or 0)
+        pnl_sol = (value_sol - cost_sol) if cost_sol else None
+        pnl_pct = ((value_sol / cost_sol) - 1.0) * 100.0 if cost_sol else None
+        item = {
+            "mint": mint,
+            "symbol": price.get("symbol") or ((local or {}).get("row") or {}).get("symbol") or mint[:4],
+            "name": price.get("name") or ((local or {}).get("row") or {}).get("name") or "",
+            "amount": acc["amount"],
+            "raw": acc["raw"],
+            "decimals": acc["decimals"],
+            "price_sol": px_sol or None,
+            "price_usd": price.get("price_usd") or None,
+            "value_sol": round(value_sol, 6),
+            "value_usd": round(value_sol * bot.sol_usd, 4),
+            "cost_sol": cost_sol or None,
+            "pnl_sol": None if pnl_sol is None else round(pnl_sol, 6),
+            "pnl_pct": None if pnl_pct is None else round(pnl_pct, 2),
+            "price_source": price.get("source"),
+            "dex_status": dex_badge(bool((local or {}).get("complete")), price),
+        }
+        tokens.append(item)
+        if pnl_pct is not None:
+            if pnl_pct >= float(sess.live_settings["tp_pct"]):
+                alerts.append({"mint": mint, "symbol": item["symbol"], "kind": "TP", "pnl_pct": item["pnl_pct"]})
+            elif pnl_pct <= -float(sess.live_settings["sl_pct"]):
+                alerts.append({"mint": mint, "symbol": item["symbol"], "kind": "SL", "pnl_pct": item["pnl_pct"]})
+    tokens.sort(key=lambda x: -float(x["value_sol"] or 0))
+    return {
+        "ok": True,
+        "wallet": wallet,
+        "sol": round(sol, 9),
+        "sol_usd": round(bot.sol_usd, 4),
+        "usd": round(sol * bot.sol_usd, 2),
+        "tokens": tokens,
+        "total_sol": round(total_sol, 6),
+        "total_usd": round(total_sol * bot.sol_usd, 2),
+        "alerts": alerts,
+        "settings": sess.live_settings,
+        "daily_loss_sol": round(sess.daily_loss_sol, 6),
+        "buy_blocked": sess.live_buy_block(0.0) if sess.daily_loss_sol >= float(sess.live_settings["daily_loss_limit_sol"]) else None,
+    }
+
+
+@app.get("/api/live/prices")
+async def api_live_prices(request: Request):
+    wallet, err = _live_guard(request, "live", 20, 12)
+    if err:
+        return err
+    raw = request.query_params.get("mints") or ""
+    mints = [m.strip() for m in raw.split(",") if valid_pubkey(m.strip())][:20]
+    out = {}
+    for mint in mints:
+        out[mint] = await asyncio.to_thread(lookup_price, mint, bot.sol_usd, bot.tokens.get(mint))
+    return {"ok": True, "wallet": wallet, "prices": out}
+
+
+@app.post("/api/live/simulate")
+async def api_live_simulate(request: Request):
+    wallet, err = _live_guard(request, "live", 8, 6)
+    if err:
+        return err
+    if not _csrf_ok(request):
+        return JSONResponse({"ok": False, "error": "cross-site request blocked"}, status_code=403)
+    body = await _json_body(request)
+    tx = str(body.get("transaction") or "")
+    if len(tx) < 80:
+        return JSONResponse({"ok": False, "error": "missing unsigned transaction"}, status_code=400)
+    try:
+        res = await rpc_call("simulateTransaction", [tx, {"encoding": "base64", "sigVerify": False, "commitment": "confirmed"}])
+    except Exception as e:
+        return JSONResponse({"ok": False, "error": f"simulate failed: {type(e).__name__}"}, status_code=502)
+    value = (res or {}).get("value") or {}
+    sim_err = value.get("err")
+    logs = value.get("logs") or []
+    return {
+        "ok": True,
+        "wallet": wallet,
+        "success": sim_err is None,
+        "err": sim_err,
+        "logs": logs[-8:],
+        "units": value.get("unitsConsumed"),
+        "warning": None if sim_err is None else "Simulation predicts this transaction will fail. Approving it may still burn fees.",
+    }
+
+
+@app.get("/api/live/settings")
+async def api_live_settings_get(request: Request):
+    wallet, err = _live_guard(request, "ctrl", 30, 20)
+    if err:
+        return err
+    sess = bot.wallet(wallet)
+    sess.roll_live_day()
+    return {"ok": True, "wallet": wallet, "settings": sess.live_settings,
+            "daily_loss_sol": sess.daily_loss_sol, "cost_basis": sess.cost_basis}
+
+
+@app.post("/api/live/settings")
+async def api_live_settings_set(request: Request):
+    wallet, err = _live_guard(request, "ctrl", 20, 10)
+    if err:
+        return err
+    body = await _json_body(request)
+    try:
+        sess = bot.wallet(wallet)
+        sess.live_settings = clamp_live_settings(body, sess.live_settings)
+    except (TypeError, ValueError) as e:
+        return JSONResponse({"ok": False, "error": f"invalid value: {e}"}, status_code=400)
+    return {"ok": True, "settings": sess.live_settings}
+
+
+@app.get("/api/live/tpsl")
+async def api_live_tpsl(request: Request):
+    wallet, err = _live_guard(request, "live", 20, 12)
+    if err:
+        return err
+    # Reuse portfolio alerts without duplicating a second unauthenticated path.
+    return await api_live_portfolio(request)
+
+
+@app.post("/api/live/fill")
+async def api_live_fill(request: Request):
+    wallet, err = _live_guard(request, "log", 20, 15)
+    if err:
+        return err
+    body = await _json_body(request)
+    mint = str(body.get("mint") or "")
+    action = str(body.get("action") or "").lower()
+    if not valid_pubkey(mint) or action not in ("buy", "sell"):
+        return JSONResponse({"ok": False, "error": "invalid fill"}, status_code=400)
+    try:
+        sol_amount = float(body.get("solAmount") or 0)
+        token_amount = float(body.get("tokenAmount") or 0)
+    except (TypeError, ValueError):
+        return JSONResponse({"ok": False, "error": "invalid amounts"}, status_code=400)
+    sess = bot.wallet(wallet)
+    sess.roll_live_day()
+    if action == "buy" and sol_amount > 0:
+        prev = sess.cost_basis.get(mint) or {"cost_sol": 0.0, "tokens": 0.0}
+        prev["cost_sol"] = float(prev.get("cost_sol") or 0) + sol_amount
+        prev["tokens"] = float(prev.get("tokens") or 0) + max(0.0, token_amount)
+        sess.cost_basis[mint] = prev
+    elif action == "sell":
+        prev = sess.cost_basis.get(mint) or {"cost_sol": 0.0, "tokens": 0.0}
+        held = float(prev.get("tokens") or 0)
+        frac = 1.0 if held <= 0 or token_amount <= 0 else min(1.0, token_amount / held)
+        cost = float(prev.get("cost_sol") or 0) * frac
+        pnl = sol_amount - cost
+        if pnl < 0:
+            sess.daily_loss_sol += abs(pnl)
+        remain_tokens = max(0.0, held - max(0.0, token_amount))
+        remain_cost = max(0.0, float(prev.get("cost_sol") or 0) - cost)
+        if remain_tokens <= 0 or frac >= 0.999:
+            sess.cost_basis.pop(mint, None)
+        else:
+            sess.cost_basis[mint] = {"cost_sol": remain_cost, "tokens": remain_tokens}
+    sess.live_fills.append({"t": time.time(), "mint": mint, "action": action, "sol": sol_amount, "tokens": token_amount})
+    sess.live_fills = sess.live_fills[-100:]
+    return {"ok": True, "daily_loss_sol": sess.daily_loss_sol, "cost_basis": sess.cost_basis.get(mint)}
+
+
+@app.get("/api/auto/status")
+async def api_auto_status(request: Request):
+    wallet, err = _require_owner(request)
+    if err:
+        return err
+    limited = _check_rate(request, "auto", 30, 20)
+    if limited:
+        return limited
+    sol = None
+    if auto.execution_mode == "sim":
+        sol = auto.sim_balance
+    elif burner_pubkey():
+        try:
+            sol = await _burner_sol()
+        except Exception:
+            sol = None
+    snap = auto.snapshot(sol)
+    snap.pop("private_key", None)
+    snap["uptime_s"] = int(time.time() - SERVER_STARTED)
+    snap["server_time"] = time.time()
+    return {"ok": True, **snap}
+
+
+@app.post("/api/auto/config")
+async def api_auto_config(request: Request):
+    wallet, err = _require_owner(request)
+    if err:
+        return err
+    limited = _check_rate(request, "auto", 20, 10)
+    if limited:
+        return limited
+    if not _csrf_ok(request):
+        return JSONResponse({"ok": False, "error": "cross-site request blocked"}, status_code=403)
+    body = await _json_body(request)
+    try:
+        auto.config = clamp_auto_config(body, auto.config)
+    except (TypeError, ValueError) as e:
+        return JSONResponse({"ok": False, "error": f"invalid value: {e}"}, status_code=400)
+    if "autopilot" in body:
+        auto.autopilot = bool(body.get("autopilot"))
+    if "auto_skim_profit" in body:
+        auto.auto_skim_profit = bool(body.get("auto_skim_profit"))
+    if body.get("aggression") in ("aggressive", "balanced"):
+        auto.aggression = str(body.get("aggression"))
+    auto.event("ctrl", "Auto-pilot settings updated" if auto.autopilot else "Manual auto config updated")
+    persist_auto()
+    return {"ok": True, "config": auto.config}
+
+
+@app.post("/api/auto/start")
+async def api_auto_start(request: Request):
+    wallet, err = _require_owner(request)
+    if err:
+        return err
+    limited = _check_rate(request, "auto", 10, 6)
+    if limited:
+        return limited
+    if not _csrf_ok(request):
+        return JSONResponse({"ok": False, "error": "cross-site request blocked"}, status_code=403)
+    if auto.execution_mode == "live" and not secrets_ready():
+        return JSONResponse({"ok": False, "error": "burner secrets are not configured", "status": "NEEDS SECRETS"},
+                            status_code=409)
+    auto.running = True
+    auto.desired_running = True
+    auto.started_at = time.time()
+    auto.pause_reason = ""
+    auto.event("ctrl", "AUTO-PILOT STARTED" if auto.autopilot else "AUTO BOT STARTED")
+    persist_auto()
+    return {"ok": True, "status": auto.status_label(), "running": True}
+
+
+@app.post("/api/auto/mode")
+async def api_auto_mode(request: Request):
+    wallet, err = _require_owner(request)
+    if err:
+        return err
+    limited = _check_rate(request, "auto", 8, 6)
+    if limited:
+        return limited
+    if not _csrf_ok(request):
+        return JSONResponse({"ok": False, "error": "cross-site request blocked"}, status_code=403)
+    body = await _json_body(request)
+    mode = str(body.get("mode") or "")
+    if mode not in ("sim", "live"):
+        return JSONResponse({"ok": False, "error": "mode must be sim or live"}, status_code=400)
+    if mode == "live":
+        if not body.get("confirm"):
+            return JSONResponse({"ok": False, "error": "live mode requires explicit confirmation"}, status_code=400)
+        if not secrets_ready():
+            return JSONResponse({"ok": False, "error": "burner secrets are not configured"}, status_code=409)
+        try:
+            bal = await _burner_sol()
+        except Exception:
+            return JSONResponse({"ok": False, "error": "could not read burner SOL"}, status_code=502)
+        need = max(float(auto.config["min_sol_reserve"]), 0.015) + 0.005
+        if bal < need:
+            return JSONResponse({"ok": False, "error": "burner SOL is below reserve"}, status_code=409)
+    auto.switch_mode(mode)
+    persist_auto()
+    return {"ok": True, "execution_mode": auto.execution_mode, "status": auto.status_label(), "running": False}
+
+
+@app.post("/api/auto/sim/reset")
+async def api_auto_sim_reset(request: Request):
+    wallet, err = _require_owner(request)
+    if err:
+        return err
+    limited = _check_rate(request, "auto", 6, 4)
+    if limited:
+        return limited
+    if not _csrf_ok(request):
+        return JSONResponse({"ok": False, "error": "cross-site request blocked"}, status_code=403)
+    auto.reset_sim(sim_start_sol(bot.sol_usd, bot.usd_idr))
+    persist_auto()
+    return {"ok": True, "sim_balance": auto.sim_balance, "sim_balance_idr": round(sol_to_idr(auto.sim_balance, bot.sol_usd, bot.usd_idr), 0), "execution_mode": auto.execution_mode}
+
+
+@app.post("/api/auto/stop")
+async def api_auto_stop(request: Request):
+    wallet, err = _require_owner(request)
+    if err:
+        return err
+    limited = _check_rate(request, "auto", 10, 6)
+    if limited:
+        return limited
+    if not _csrf_ok(request):
+        return JSONResponse({"ok": False, "error": "cross-site request blocked"}, status_code=403)
+    auto.running = False
+    auto.desired_running = False
+    auto.event("ctrl", "AUTO BOT PAUSED")
+    persist_auto()
+    return {"ok": True, "status": auto.status_label(), "running": False}
+
+
+@app.post("/api/auto/panic")
+async def api_auto_panic(request: Request):
+    wallet, err = _require_owner(request)
+    if err:
+        return err
+    limited = _check_rate(request, "auto", 6, 4)
+    if limited:
+        return limited
+    if not _csrf_ok(request):
+        return JSONResponse({"ok": False, "error": "cross-site request blocked"}, status_code=403)
+    auto.running = False
+    auto.desired_running = False
+    persist_auto()
+    sold = []
+    errors = []
+    for mint in list(auto.positions.keys()):
+        try:
+            await _auto_sell(mint, 100.0, "Panic Sell All")
+            sold.append(mint)
+        except Exception as e:
+            errors.append(type(e).__name__)
+    body = await _json_body(request)
+    if body.get("fallback_sim", True) and auto.execution_mode == "live":
+        auto.switch_mode("sim")
+    auto.event("ctrl", f"PANIC SELL ALL ({len(sold)} closed)")
+    persist_auto()
+    return {"ok": True, "sold": len(sold), "errors": errors, "status": auto.status_label(), "execution_mode": auto.execution_mode}
+
+
+@app.post("/api/auto/sell")
+async def api_auto_sell(request: Request):
+    wallet, err = _require_owner(request)
+    if err:
+        return err
+    limited = _check_rate(request, "auto", 8, 6)
+    if limited:
+        return limited
+    if not _csrf_ok(request):
+        return JSONResponse({"ok": False, "error": "cross-site request blocked"}, status_code=403)
+    body = await _json_body(request)
+    mint = str(body.get("mint") or "")
+    if mint not in auto.positions:
+        return JSONResponse({"ok": False, "error": "position not found"}, status_code=404)
+    try:
+        await _auto_sell(mint, 100.0, "Manual Sell Now")
+    except Exception as e:
+        return JSONResponse({"ok": False, "error": f"sell failed: {type(e).__name__}"}, status_code=502)
+    return {"ok": True, "mint": mint}
+
+
+@app.post("/api/auto/withdraw")
+async def api_auto_withdraw(request: Request):
+    wallet, err = _require_owner(request)
+    if err:
+        return err
+    limited = _check_rate(request, "auto", 6, 4)
+    if limited:
+        return limited
+    if not _csrf_ok(request):
+        return JSONResponse({"ok": False, "error": "cross-site request blocked"}, status_code=403)
+    body = await _json_body(request)
+    if any(k in body for k in ("destination", "to", "address", "owner", "privateKey", "secretKey", "seed")):
+        return JSONResponse({"ok": False, "error": "withdraw destination is fixed to the owner wallet"}, status_code=400)
+    if not secrets_ready():
+        return JSONResponse({"ok": False, "error": "burner secrets are not configured"}, status_code=409)
+    dest = owner_wallet()
+    full = bool(body.get("fullSweep"))
+    kp = load_burner_keypair()
+    if kp is None:
+        return JSONResponse({"ok": False, "error": "burner wallet is not configured"}, status_code=409)
+    try:
+        bal = await _rpc("getBalance", [str(kp.pubkey()), {"commitment": "confirmed"}])
+        lamports = int(bal["value"])
+        reserve = 0 if full else int(float(auto.config["min_sol_reserve"]) * LAMPORTS)
+        send = lamports - reserve - 5000
+        if send <= 0:
+            return JSONResponse({"ok": False, "error": "not enough SOL to withdraw after reserve"}, status_code=400)
+        bh = await _rpc("getLatestBlockhash", [{"commitment": "confirmed"}])
+        blockhash = ((bh or {}).get("value") or {}).get("blockhash")
+        signed = await asyncio.to_thread(build_sol_transfer, kp, dest, send, blockhash)
+        sig = await _simulate_and_send(signed)
+    except Exception as e:
+        return JSONResponse({"ok": False, "error": f"withdraw failed: {type(e).__name__}"}, status_code=502)
+    auto.event("ctrl", f"Withdrew {send / LAMPORTS:.4f} SOL to owner wallet")
+    return {"ok": True, "signature": sig, "lamports": send, "destination": dest}
 
 
 @app.websocket("/ws")
 async def ws_endpoint(ws: WebSocket):
     await ws.accept()
     bot.clients.add(ws)
+    wallet = read_session_cookie(ws.cookies.get(COOKIE_NAME))
+    if wallet and not valid_pubkey(wallet):
+        wallet = None
     try:
         async with bot.lock:
-            await ws.send_text(json.dumps({"type": "state", "data": bot.state()}))
+            if wallet:
+                bot.wallet(wallet)
+            await ws.send_text(json.dumps({"type": "state", "data": bot.state(wallet)}))
         while True:
             await ws.receive_text()
     except WebSocketDisconnect:

@@ -1,0 +1,5 @@
+CREATE TABLE IF NOT EXISTS auto_state (
+  id INTEGER PRIMARY KEY,
+  payload TEXT NOT NULL,
+  updated_at DOUBLE PRECISION NOT NULL
+);

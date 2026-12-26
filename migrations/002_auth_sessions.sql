@@ -1,0 +1,17 @@
+CREATE TABLE IF NOT EXISTS auth_meta (
+  k TEXT PRIMARY KEY,
+  v TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS auth_sessions (
+  token_hash TEXT PRIMARY KEY,
+  pubkey TEXT NOT NULL,
+  exp DOUBLE PRECISION NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS auth_nonces (
+  pubkey TEXT PRIMARY KEY,
+  nonce TEXT NOT NULL,
+  message TEXT NOT NULL,
+  exp DOUBLE PRECISION NOT NULL
+);

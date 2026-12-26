@@ -242,6 +242,39 @@ class PaperTrader:
         return out
 
     # ------------------------------------------------------------- report
+    def export_state(self) -> Dict[str, Any]:
+        return {
+            "running": self.running,
+            "cash": self.cash,
+            "start_balance": self.start_balance,
+            "day_start_equity": self.day_start_equity,
+            "day_key": self.day_key,
+            "positions": self.positions,
+            "closed": self.closed[-200:],
+            "equity_history": self.equity_history[-600:],
+            "halted_reason": self.halted_reason,
+            "started_at": self.started_at,
+            "traded_mints": sorted(self.traded_mints),
+        }
+
+    def import_state(self, data: Optional[Dict[str, Any]]) -> None:
+        if not isinstance(data, dict):
+            return
+        self.running = bool(data.get("running", True))
+        self.cash = float(data.get("cash") or self.s.starting_balance_usd)
+        self.start_balance = float(data.get("start_balance") or self.s.starting_balance_usd)
+        self.day_start_equity = float(data.get("day_start_equity") or self.cash)
+        self.day_key = str(data.get("day_key") or self.day_key)
+        positions = data.get("positions") or {}
+        self.positions = positions if isinstance(positions, dict) else {}
+        closed = data.get("closed") or []
+        self.closed = closed if isinstance(closed, list) else []
+        hist = data.get("equity_history") or []
+        self.equity_history = hist if isinstance(hist, list) and hist else self.equity_history
+        self.halted_reason = str(data.get("halted_reason") or "")
+        self.started_at = float(data.get("started_at") or time.time())
+        self.traded_mints = set(data.get("traded_mints") or [])
+
     def snapshot(self) -> Dict[str, Any]:
         now = time.time()
         eq = self.equity()
