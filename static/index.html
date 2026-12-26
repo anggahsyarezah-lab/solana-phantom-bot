@@ -54,6 +54,11 @@
   .pill.sim .dot{background:var(--amber);box-shadow:0 0 8px var(--amber)}
   .pill.off{color:var(--red);border-color:rgba(255,59,92,.35)}
   .pill.off .dot{background:var(--red);box-shadow:none}
+  .modebanner{margin:0 0 10px;padding:10px 12px;border-radius:12px;font-weight:800;letter-spacing:1.4px;text-align:center;font-size:13px}
+  .modebanner.sim{color:#1a1200;background:linear-gradient(90deg,#ffc247,#ffe08a);border:1px solid #ffc247}
+  .modebanner.live{color:#fff;background:linear-gradient(90deg,#ff3b5c,#ff7a18);border:1px solid #ff3b5c;box-shadow:0 0 18px rgba(255,59,92,.35)}
+  .preflight div{padding:4px 0;border-bottom:1px solid rgba(61,231,255,.08);font-size:12px}
+  .preflight .ok{color:var(--green)} .preflight .bad{color:var(--amber)}
   .wallet{border:1px solid rgba(0,255,136,.6);color:#000;background:var(--green);font-weight:700}
   .wallet.connected{background:rgba(0,255,136,.08);color:var(--green)}
   .wallet.open{background:#ab9ff2;border-color:#ab9ff2;color:#000}
@@ -245,6 +250,7 @@
   </div>
 
   <div class="meta" id="authError" style="display:none;color:#ff6b81;padding:8px 12px"></div>
+  <div class="modebanner sim" id="modeBanner">SIM (PAPER) — bukan uang asli</div>
 
   <!-- Balance -->
   <section class="bal">
@@ -315,6 +321,10 @@
     <div class="box"><span>RUGS BLOCKED</span><b class="mono" id="telRugs">0</b></div>
     <div class="box"><span>LIVE READINESS</span><b class="mono" id="telReady">BELUM SIAP</b></div>
   </section>
+  <section class="hud" id="preflightCard">
+    <h3>PRE-FLIGHT LIVE CHECKLIST</h3>
+    <div id="preflightList" class="preflight meta">Menunggu status server…</div>
+  </section>
 
   <!-- Active token chart -->
   <section class="chart">
@@ -359,6 +369,7 @@
       <button class="g" id="modeSim">SIM (PAPER)</button>
       <button id="modeLive">LIVE (REAL SOL)</button>
       <span class="pill sim" id="autoModeBadge">SIM (PAPER)</span>
+      <span class="pill" id="hudModeBig">SIM</span>
       <span class="pill sim" id="autoRegime">NORMAL</span>
       <button class="g" id="aggOn">AGGRESSIVE</button>
       <button id="aggOff">BALANCED</button>
@@ -404,7 +415,7 @@
       <button id="autoCopy">Copy Burner</button>
       <button class="g" id="autoStart">Start Auto-Pilot</button>
       <button id="autoStop">Stop</button>
-      <button class="r" id="autoPanic">Panic Sell All</button>
+      <button class="r" id="autoPanic">EMERGENCY SELL ALL / SIM</button>
       <button id="autoWithdraw">Withdraw to Main Phantom</button>
     </div>
     <div class="tlist" style="margin-top:12px"><div class="label">OPEN AUTO POSITIONS</div><div id="autoPos"><div class="empty">Sign in to see open auto positions.</div></div></div>
@@ -588,6 +599,33 @@ async function poll(){ if (!state.wsOk){ try{ const r = await api("/api/state");
 setInterval(poll, 2000);
 
 // ---------------------------------------------------------------- render
+function paintModeBanner(mode){
+  const liveMode = mode === "live";
+  const banner = $("modeBanner");
+  if (banner){
+    banner.className = "modebanner " + (liveMode ? "live" : "sim");
+    banner.textContent = liveMode ? "LIVE (REAL SOL) — uang asli" : "SIM (PAPER) — bukan uang asli";
+  }
+  if ($("hudModeBig")) {
+    $("hudModeBig").textContent = liveMode ? "LIVE MONEY" : "SIM PAPER";
+    $("hudModeBig").className = liveMode ? "pill off" : "pill sim";
+  }
+}
+function paintPreflight(pre, d){
+  if (!$("preflightList")) return;
+  const items = (pre && pre.items) || [];
+  if (items.length){
+    $("preflightList").innerHTML = items.map(c => '<div class="' + (c.ok ? "ok" : "bad") + '">' + (c.ok ? "✓ " : "• ") + esc(c.name) + (c.ok ? " · lolos" : " · belum") + "</div>").join("");
+    return;
+  }
+  const ready = ((d && d.auto) || {}).readiness || {};
+  const checks = [
+    ["Live Feed OK", d && d.feed_source === "LIVE PUMP.FUN STREAM"],
+    ["SIM Track Record Gate", (ready.trades || 0) >= 20 && (ready.net_pnl_sol || 0) > 0 && (ready.profit_factor || 0) >= 1.2],
+    ["Risk Firewall Active", true],
+  ];
+  $("preflightList").innerHTML = checks.map(c => '<div class="' + (c[1] ? "ok" : "bad") + '">' + (c[1] ? "✓ " : "• ") + c[0] + (c[1] ? " · lolos" : " · belum") + "</div>").join("");
+}
 function paintAutoBtn(running, reconnecting){
   const b = $("autoTabBtn"); if (!b) return;
   b.classList.toggle("liveon", !!running && !reconnecting);
@@ -638,6 +676,8 @@ function applyState(d){
   $("stRugs").textContent = s.rugs_blocked||0;
   $("stTrades").textContent = s.trades||0;
   paintAutoBtn(!!((d.auto||{}).running), d.feed_source === "RECONNECTING");
+  paintModeBanner(((d.auto||{}).execution_mode) || "sim");
+  paintPreflight(((d.auto||{}).preflight) || null, d);
   const ready = ((d.auto||{}).readiness)||{};
   if ($("telFeed")) $("telFeed").textContent = live ? "LIVE" : (reconnecting ? "Reconnecting" : (d.feed_source || "—"));
   if ($("telPnl")) $("telPnl").textContent = Number(ready.net_pnl_sol || 0).toFixed(4) + " SOL";
@@ -1218,7 +1258,9 @@ async function loadAuto(){
   if ($("aggOff")) $("aggOff").className = aggressive ? "" : "g";
   const mode = d.execution_mode || "sim";
   $("autoModeBadge").textContent = mode === "live" ? "LIVE (REAL SOL)" : "SIM (PAPER)";
-  $("autoModeBadge").className = mode === "live" ? "pill live" : "pill sim";
+  $("autoModeBadge").className = mode === "live" ? "pill off" : "pill sim";
+  paintModeBanner(mode);
+  paintPreflight(d.preflight || null, {feed_source: (state.data || {}).feed_source, auto: d});
   $("readyCard").style.display = mode === "sim" ? "" : "none";
   const ready = d.readiness || {};
   $("readyBadge").textContent = ready.label || "BELUM SIAP (Masih Uji Coba)";
@@ -1281,7 +1323,7 @@ $("modeLive").onclick = async () => {
 };
 $("resetSim").onclick = async () => { if (!confirm("Reset SIM balance to 0.5 SOL and clear SIM trades?")) return; const r = await post("/api/auto/sim/reset", {}); toast(r.ok ? "SIM reset" : "reset failed"); loadAuto(); };
 $("autoStop").onclick = async () => { const r = await post("/api/auto/stop"); toast(r.ok ? "AUTO BOT paused" : "stop failed"); loadAuto(); };
-$("autoPanic").onclick = async () => { if (!confirm("Panic sell all burner positions?")) return; const r = await post("/api/auto/panic"); toast(r.ok ? "Panic sell sent" : "panic failed"); loadAuto(); };
+$("autoPanic").onclick = async () => { if (!confirm("EMERGENCY SELL ALL and fallback to SIM?")) return; const r = await post("/api/auto/panic", { fallback_sim: true }); toast(r.ok ? "Emergency flatten sent" : "panic failed"); loadAuto(); };
 $("autoWithdraw").onclick = async () => { if (!confirm("Withdraw burner SOL to your main Phantom wallet?")) return; const r = await post("/api/auto/withdraw", {}); toast(r.ok ? "Withdraw sent" : ((r.data&&r.data.error)||"withdraw failed")); loadAuto(); };
 $("autoSave").onclick = async () => {
   const r = await post("/api/auto/config", { buy_amount_sol: $("autoBuyAmt").value, max_open_positions: $("autoMaxPos").value,

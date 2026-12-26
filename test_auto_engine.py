@@ -13,6 +13,7 @@ from auto_trader import (
     AutoTrader,
     autopilot_sizing,
     choose_regime,
+    net_edge_block,
     readiness_score,
     sim_buy_debit,
     sim_sell_credit,
@@ -392,6 +393,89 @@ class AutoEngineTest(unittest.TestCase):
         bot.note_candidate(mint, row, 1.2, 42)
         bot.note_candidate(mint, row, 1.1, 41)
         self.assertEqual(bot.entry_ready(mint, row, 1.1, 41), "fakeout")
+
+    def test_daily_loss_pauses_entries_without_clearing_desired_running(self) -> None:
+        bot = AutoTrader()
+        bot.running = True
+        bot.desired_running = True
+        bot.daily_loss_sol = 1.0
+        bot.config["daily_loss_limit_sol"] = 0.1
+        with mock.patch("auto_trader.secrets_ready", return_value=True):
+            self.assertEqual(bot.buy_block(1.0), "daily loss limit reached")
+        self.assertTrue(bot.desired_running)
+        self.assertTrue(bot.running)
+
+    def test_live_gas_floor_blocks_buy(self) -> None:
+        bot = AutoTrader()
+        bot.execution_mode = "live"
+        bot.running = True
+        bot.config["buy_amount_sol"] = 0.02
+        bot.config["min_sol_reserve"] = 0.01
+        with mock.patch("auto_trader.secrets_ready", return_value=True):
+            self.assertEqual(bot.buy_block(0.03), "burner SOL below reserve + buy amount")
+
+    def test_priority_fee_cap(self) -> None:
+        from server import capped_priority_fee
+        self.assertLessEqual(capped_priority_fee(0.02, 0.05), 0.0004)
+
+    def test_idempotent_order_lock(self) -> None:
+        import server
+        server.INFLIGHT.clear()
+        self.assertFalse(server.order_in_flight("buy", "MintLock"))
+        server.INFLIGHT["buy:MintLock"] = time.time()
+        self.assertTrue(server.order_in_flight("buy", "MintLock"))
+        server.INFLIGHT.clear()
+
+    def test_graduation_sell_falls_back_to_jupiter(self) -> None:
+        from server import swap_source_order
+        self.assertEqual(swap_source_order(False)[0], "pumpportal")
+        self.assertEqual(swap_source_order(True)[0], "jupiter")
+        self.assertEqual(swap_source_order(False, prefer_jupiter=True)[0], "jupiter")
+
+    def test_reconcile_handles_dust_and_manual_sell(self) -> None:
+        bot = AutoTrader()
+        bot.open_position("MintKeep111111111111111111111111111", "KEEP", 0.02, 1.0, 10)
+        bot.open_position("MintGone111111111111111111111111111", "GONE", 0.02, 1.0, 10)
+        stats = bot.reconcile_holdings({
+            "MintKeep111111111111111111111111111": 8.5,
+            "MintDust111111111111111111111111111": 0.2,
+            "MintNew1111111111111111111111111111": 4.0,
+        }, sol_balance=0.42)
+        self.assertEqual(bot.positions["MintKeep111111111111111111111111111"]["token_amount"], 8.5)
+        self.assertNotIn("MintGone111111111111111111111111111", bot.positions)
+        self.assertNotIn("MintDust111111111111111111111111111", bot.positions)
+        self.assertIn("MintNew1111111111111111111111111111", bot.positions)
+        self.assertEqual(stats["removed"], 1)
+        self.assertAlmostEqual(bot.last_balance, 0.42)
+
+    def test_wash_trading_and_edge_gate(self) -> None:
+        bot = AutoTrader()
+        bot.config["min_analyst_score"] = 70
+        bot.config["confirm_sec"] = 0
+        row = {"verdict": "PASSED", "score": 90, "bonding_pct": 20, "creator": "Dev",
+               "trade_samples": 5, "buys": 6, "sells": 1, "unique_buyers": 1, "v_sol": 30}
+        self.assertEqual(bot.entry_ready("MintWash", row, 1.0, 30), "few buyers")
+        self.assertEqual(net_edge_block({"v_sol": 3, "score": 90}, 3, 0.02, 4.0, 0.0001), "edge below round-trip cost")
+        self.assertIsNone(net_edge_block({"v_sol": 30, "score": 90}, 40, 0.02, 4.0, 0.0001))
+
+    def test_health_preflight_hides_wallet_secrets(self) -> None:
+        import asyncio
+        import inspect
+        import server
+        data = asyncio.run(server.api_health())
+        blob = str(data).lower()
+        self.assertNotIn("private", blob)
+        self.assertNotIn("secretkey", blob)
+        self.assertNotIn("burner_pubkey", blob)
+        self.assertIn("preflight", data)
+        self.assertIn("execution_mode", data)
+        self.assertIn("feed_ok", data["preflight"])
+        for fn in (server.api_auto_panic, server.api_auto_mode, server.api_auto_withdraw, server.api_auto_config):
+            src = inspect.getsource(fn)
+            self.assertIn("_require_owner", src)
+        withdraw_src = inspect.getsource(server.api_auto_withdraw)
+        self.assertIn("owner_wallet()", withdraw_src)
+        self.assertIn("destination is fixed", withdraw_src)
 
     def test_stop_clears_desired_running(self) -> None:
         bot = AutoTrader()

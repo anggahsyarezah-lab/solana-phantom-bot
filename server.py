@@ -121,6 +121,13 @@ JUPITER_BASES = [u.strip().rstrip("/") for u in os.environ.get(
 GOPLUS_URL = os.environ.get("GOPLUS_URL", "https://api.gopluslabs.io/api/v1/solana/token_security")
 GOPLUS_TIMEOUT = float(os.environ.get("GOPLUS_TIMEOUT_SEC", "3.5") or 3.5)
 SOLANA_RPC_URL = os.environ.get("SOLANA_RPC_URL", "https://api.mainnet-beta.solana.com").strip()
+SOLANA_RPC_FALLBACKS = [u.strip() for u in os.environ.get(
+    "SOLANA_RPC_FALLBACKS", "https://api.mainnet-beta.solana.com,https://solana-rpc.publicnode.com"
+).split(",") if u.strip() and u.strip() != SOLANA_RPC_URL]
+INFLIGHT: Dict[str, float] = {}
+LAST_SIG: Dict[str, str] = {}
+RPC_OK = False
+LAST_RPC_OK = 0.0
 SOL_PRICE_FALLBACK = float(os.environ.get("SOL_PRICE_USD", "150") or 150)
 FORCE_SIM = os.environ.get("FORCE_SIM_FEED", "false").strip().lower() in ("1", "true", "yes")
 DEFAULT_SLIPPAGE = float(os.environ.get("DEFAULT_SLIPPAGE_PCT", "15") or 15)
@@ -730,6 +737,7 @@ class Bot:
                     "skip_reasons": dict(sorted(auto.skip_counts.items(), key=lambda kv: -kv[1])[:8]),
                 },
                 "readiness": readiness_score(auto.ledgers["sim"] if auto.execution_mode != "sim" else auto._ledger_snapshot()),
+                "preflight": preflight_status(),
             },
             "filters": filters.s.to_dict(),
             "check_names": CHECK_NAMES,
@@ -1053,11 +1061,9 @@ async def rpc_poll_loop() -> None:
         if not items:
             continue
         try:
-            res = await asyncio.to_thread(
-                _http_json, SOLANA_RPC_URL,
-                {"jsonrpc": "2.0", "id": 1, "method": "getMultipleAccounts",
-                 "params": [[c for _, c in items], {"encoding": "base64", "commitment": "confirmed"}]}, 8.0)
-            values = res["result"]["value"]
+            res = await _rpc("getMultipleAccounts",
+                             [[c for _, c in items], {"encoding": "base64", "commitment": "confirmed"}], 8.0)
+            values = (res or {}).get("value") or []
         except Exception as e:
             log.debug("RPC poll failed: %s", e)
             continue
@@ -1204,12 +1210,34 @@ async def broadcast_loop() -> None:
             log.debug("broadcast error %s", e)
 
 
+def order_in_flight(action: str, mint: str, now: Optional[float] = None) -> bool:
+    ts = INFLIGHT.get(f"{action}:{mint}")
+    return bool(ts and (now or time.time()) - ts < 45)
+
+
+def swap_source_order(graduated: bool, prefer_jupiter: bool = False) -> List[str]:
+    if prefer_jupiter or graduated:
+        return ["jupiter", "pumpportal"]
+    return ["pumpportal", "jupiter"]
+
+
 async def _rpc(method: str, params: list, timeout: float = 8.0) -> Any:
-    res = await asyncio.to_thread(_http_json, SOLANA_RPC_URL,
-                                  {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}, timeout)
-    if "error" in res:
-        raise RuntimeError(str(res["error"])[:200])
-    return res.get("result")
+    global RPC_OK, LAST_RPC_OK
+    last_err = "rpc failed"
+    for url in [SOLANA_RPC_URL] + SOLANA_RPC_FALLBACKS:
+        try:
+            res = await asyncio.to_thread(_http_json, url,
+                                          {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}, timeout)
+            if "error" in res:
+                raise RuntimeError(str(res["error"])[:200])
+            RPC_OK = True
+            LAST_RPC_OK = time.time()
+            return res.get("result")
+        except Exception as e:
+            last_err = type(e).__name__
+            continue
+    RPC_OK = False
+    raise RuntimeError(last_err)
 
 
 async def _burner_sol() -> float:
@@ -1300,34 +1328,50 @@ async def maybe_skim_profit(balance: float) -> None:
     persist_auto()
 
 
+def capped_priority_fee(trade_sol: float, fee_sol: float) -> float:
+    cap = max(0.00005, min(0.002, abs(float(trade_sol)) * 0.02))
+    return max(0.0, min(float(fee_sol), cap))
+
+
 async def _execute_swap(action: str, mint: str, amount: Any, denom_sol: bool) -> str:
+    lock_key = f"{action}:{mint}"
+    if order_in_flight(action, mint):
+        raise RuntimeError("order already in flight")
+    INFLIGHT[lock_key] = time.time()
     pk = burner_pubkey()
     last_err = "swap failed"
-    for attempt in range(3):
-        try:
-            unsigned = await _build_unsigned_for(
-                pk, action, mint, amount, denom_sol,
-                float(auto.config["slippage_pct"]), float(auto.config["priority_fee_sol"]),
-            )
-            signed = await asyncio.to_thread(sign_unsigned_tx, unsigned)
-            sig = await _simulate_and_send(signed)
-            if auto.autopilot:
-                auto.reset_fees()
-            return sig
-        except Exception as e:
-            last_err = type(e).__name__
-            if auto.autopilot and attempt < 2:
-                auto.bump_fees()
-                auto.event("fee", "Transaksi macet, bot menaikkan slippage dan priority fee sebentar")
-            await asyncio.sleep(0.6)
-    raise RuntimeError(last_err)
+    trade_sol = float(amount) if denom_sol else float(auto.config.get("buy_amount_sol") or 0.02)
+    try:
+        for attempt in range(3):
+            try:
+                slip = min(8.0 if action == "buy" else 12.0, float(auto.config["slippage_pct"]))
+                fee = capped_priority_fee(trade_sol, float(auto.config["priority_fee_sol"]) * (1.0 + attempt))
+                unsigned = await _build_unsigned_for(
+                    pk, action, mint, amount, denom_sol, slip, fee,
+                    prefer_jupiter=(action == "sell" and attempt > 0),
+                )
+                signed = await asyncio.to_thread(sign_unsigned_tx, unsigned)
+                sig = await _simulate_and_send(signed)
+                LAST_SIG[lock_key] = sig
+                if auto.autopilot:
+                    auto.reset_fees()
+                return sig
+            except Exception as e:
+                last_err = type(e).__name__
+                if auto.autopilot and attempt < 2:
+                    auto.bump_fees()
+                    auto.event("fee", "Transaksi macet, bot menaikkan priority fee sebentar")
+                await asyncio.sleep(0.6)
+        raise RuntimeError(last_err)
+    finally:
+        INFLIGHT.pop(lock_key, None)
 
 
 async def _build_unsigned_for(pubkey: str, action: str, mint: str, amount: Any, denom_sol: bool,
-                              slippage: float, priority_fee: float) -> bytes:
+                              slippage: float, priority_fee: float, prefer_jupiter: bool = False) -> bytes:
     info = bot.tokens.get(mint, {})
     graduated = bool(info.get("complete"))
-    order = ["jupiter", "pumpportal"] if graduated else ["pumpportal", "jupiter"]
+    order = swap_source_order(graduated, prefer_jupiter or action == "sell" and graduated)
     last_err = "no swap source"
     for src in order:
         try:
@@ -1348,6 +1392,9 @@ async def _build_unsigned_for(pubkey: str, action: str, mint: str, amount: Any, 
             if amount_raw <= 0:
                 raise RuntimeError("token balance is zero")
             j = await asyncio.to_thread(_build_jupiter, pubkey, action, mint, amount_raw, slippage, priority_fee)
+            impact = float((j.get("quote") or {}).get("priceImpactPct") or 0)
+            if impact > 8.0:
+                raise RuntimeError("price impact too high")
             return j["tx"]
         except Exception as e:
             last_err = f"{src}: {str(e)[:160]}"
@@ -1370,6 +1417,10 @@ async def _auto_sell(mint: str, pct: float, reason: str) -> None:
         return
     sig = await _execute_swap("sell", mint, f"{pct:g}%", False)
     auto.close_position(mint, proceeds, reason, pct)
+    try:
+        await reconcile_auto_positions()
+    except Exception:
+        pass
     auto.record_trade("sell", mint, str(pos.get("symbol") or "?"), sig, proceeds, reason)
     auto.event("tx", f"sold via {sig[:8]}…")
     persist_auto()
@@ -1381,34 +1432,24 @@ async def reconcile_auto_positions() -> None:
         return
     try:
         accounts = await _wallet_token_accounts(pk)
+        sol = await _burner_sol()
     except Exception:
         return
-    held = {a["mint"]: a for a in accounts if float(a.get("amount") or 0) > 0}
-    for mint, acc in held.items():
-        if mint in auto.positions:
-            auto.positions[mint]["token_amount"] = float(acc.get("amount") or 0)
+    held = {a["mint"]: float(a.get("amount") or 0) for a in accounts}
+    before = set(auto.positions)
+    stats = auto.reconcile_holdings(held, sol)
+    for mint in auto.positions:
+        if mint in before:
             continue
         local = bot.tokens.get(mint) or {}
         price = float(local.get("price_sol") or 0) or 0.0
-        auto.positions[mint] = {
-            "mint": mint,
-            "symbol": ((local.get("row") or {}).get("symbol") or mint[:4]),
-            "entry_sol": 0.0,
-            "token_amount": float(acc.get("amount") or 0),
-            "entry_price": price or 1e-12,
-            "live_price": price,
-            "peak_price": price,
-            "pnl_pct": 0.0,
-            "peak_pnl_pct": 0.0,
-            "opened_at": time.time(),
-            "partial_tp_done": False,
-            "reconciled": True,
-        }
+        auto.positions[mint]["symbol"] = ((local.get("row") or {}).get("symbol") or mint[:4])
+        auto.positions[mint]["entry_price"] = price or 1e-12
+        auto.positions[mint]["live_price"] = price
+        auto.positions[mint]["peak_price"] = price
         auto.event("sync", f"Reconciled on-chain position {mint[:4]}…")
-    for mint in list(auto.positions.keys()):
-        if mint not in held:
-            auto.positions.pop(mint, None)
-            auto.event("sync", f"Removed closed position {mint[:4]}…")
+    if stats["removed"]:
+        auto.event("sync", f"Removed {stats['removed']} closed or dust position(s)")
 
 
 async def auto_engine_loop() -> None:
@@ -1497,10 +1538,24 @@ async def auto_engine_loop() -> None:
                 auto.record_trade("buy", mint, str(row.get("symbol") or "?"), "", amount, "sim entry")
                 auto.event("tx", f"SIM beli ${row.get('symbol')} {amount:.4f} SOL, fee dan slippage sudah dipotong")
             else:
+                amount = min(amount, float(auto.config.get("buy_amount_ceiling_sol") or 0.08), 0.08)
+                if sol - amount < 0.015:
+                    continue
+                try:
+                    held_now = await _wallet_token_accounts(burner_pubkey() or "")
+                    if any(a.get("mint") == mint and float(a.get("amount") or 0) >= 1 for a in held_now):
+                        auto.event("sync", f"Skip buy ${row.get('symbol')}: burner already holds this mint")
+                        continue
+                except Exception:
+                    pass
                 sig = await _execute_swap("buy", mint, amount, True)
                 auto.open_position(mint, str(row.get("symbol") or "?"), amount, price, 0.0, str(row.get("creator") or ""))
                 auto.record_trade("buy", mint, str(row.get("symbol") or "?"), sig, amount, "entry")
                 auto.event("tx", f"bought via {sig[:8]}…")
+                try:
+                    await reconcile_auto_positions()
+                except Exception:
+                    pass
             persist_auto()
         except Exception as e:
             auto.last_error = type(e).__name__
@@ -1536,15 +1591,15 @@ async def lifespan(app: FastAPI):
         auto.roll_day()
         loss_breached = auto.daily_loss_sol >= float(auto.config["daily_loss_limit_sol"])
         can_run = auto.execution_mode == "sim" or secrets_ready()
-        if auto.desired_running and can_run and not loss_breached:
+        if auto.desired_running and can_run:
             auto.running = True
             if not auto.started_at:
                 auto.started_at = time.time()
-            auto.event("ctrl", "AUTO-PILOT resumed after server start")
-        elif auto.desired_running and loss_breached:
-            auto.desired_running = False
-            auto.running = False
-            auto.pause_reason = "daily loss limit reached"
+            if loss_breached:
+                auto.pause_reason = "daily loss limit reached"
+                auto.event("ctrl", "AUTO-PILOT resumed; new entries stay paused until the next UTC+7 day")
+            else:
+                auto.event("ctrl", "AUTO-PILOT resumed after server start")
         persist_auto()
     except Exception as e:
         auto.last_error = type(e).__name__
@@ -1707,6 +1762,43 @@ async def _json_body(request: Request) -> Dict[str, Any]:
         return {}
 
 
+def preflight_status() -> Dict[str, Any]:
+    ready = readiness_score(auto.ledgers["sim"])
+    feed_ok = bool(bot.feed_live and bot.feed_source == FEED_LIVE)
+    rpc_ok = bool(RPC_OK or (LAST_RPC_OK and time.time() - LAST_RPC_OK < 180))
+    gas_ok = True
+    if auto.execution_mode == "live":
+        gas_ok = bool(secrets_ready() and float(auto.last_balance or 0) >= 0.015)
+    elif secrets_ready():
+        gas_ok = float(auto.last_balance or 0) >= 0.015 or auto.execution_mode == "sim"
+    track_ok = bool(
+        int(ready.get("trades") or 0) >= 20
+        and float(ready.get("net_pnl_sol") or 0) > 0
+        and float(ready.get("profit_factor") or 0) >= 1.2
+        and float(ready.get("max_drawdown_pct") or 0) <= 20
+    )
+    firewall_ok = True
+    checks = {
+        "feed_ok": feed_ok,
+        "rpc_ok": rpc_ok,
+        "gas_ok": gas_ok,
+        "track_record_ok": track_ok,
+        "firewall_ok": firewall_ok,
+    }
+    return {
+        **checks,
+        "ok": all(checks.values()),
+        "execution_mode": auto.execution_mode,
+        "items": [
+            {"name": "Live Feed OK", "ok": feed_ok},
+            {"name": "RPC & Quote Route OK", "ok": rpc_ok},
+            {"name": "Burner Wallet & Gas Reserve OK", "ok": gas_ok},
+            {"name": "SIM Track Record Gate", "ok": track_ok},
+            {"name": "Risk Firewall Active", "ok": firewall_ok},
+        ],
+    }
+
+
 # ------------------------------------------------------------------ state & controls
 @app.get("/api/state")
 async def api_state(request: Request):
@@ -1719,6 +1811,11 @@ async def api_state(request: Request):
 
 @app.get("/api/health")
 async def api_health():
+    if not (RPC_OK and LAST_RPC_OK and time.time() - LAST_RPC_OK < 60):
+        try:
+            await _rpc("getHealth", [], 3.0)
+        except Exception:
+            pass
     return {
         "ok": True,
         "app": "ApexPump",
@@ -1726,6 +1823,8 @@ async def api_health():
         "feed_source": bot.feed_source,
         "feed_live": bool(bot.feed_live),
         "readiness": (auto.snapshot().get("readiness") or {}).get("label"),
+        "preflight_ok": bool(preflight_status().get("ok")),
+        "preflight": preflight_status(),
         "auto_running": bool(auto.running),
         "desired_running": bool(auto.desired_running),
         "execution_mode": auto.execution_mode,
@@ -1979,11 +2078,7 @@ async def api_settings(request: Request):
 
 # ------------------------------------------------------------------ Phantom (non-custodial helpers)
 async def rpc_call(method: str, params: list, timeout: float = 8.0) -> Any:
-    res = await asyncio.to_thread(_http_json, SOLANA_RPC_URL,
-                                  {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}, timeout)
-    if "error" in res:
-        raise RuntimeError(str(res["error"])[:200])
-    return res.get("result")
+    return await _rpc(method, params, timeout)
 
 
 @app.get("/api/phantom/balance/{pubkey}")
@@ -2465,6 +2560,8 @@ async def api_auto_config(request: Request):
     limited = _check_rate(request, "auto", 20, 10)
     if limited:
         return limited
+    if not _csrf_ok(request):
+        return JSONResponse({"ok": False, "error": "cross-site request blocked"}, status_code=403)
     body = await _json_body(request)
     try:
         auto.config = clamp_auto_config(body, auto.config)
@@ -2489,6 +2586,8 @@ async def api_auto_start(request: Request):
     limited = _check_rate(request, "auto", 10, 6)
     if limited:
         return limited
+    if not _csrf_ok(request):
+        return JSONResponse({"ok": False, "error": "cross-site request blocked"}, status_code=403)
     if auto.execution_mode == "live" and not secrets_ready():
         return JSONResponse({"ok": False, "error": "burner secrets are not configured", "status": "NEEDS SECRETS"},
                             status_code=409)
@@ -2509,6 +2608,8 @@ async def api_auto_mode(request: Request):
     limited = _check_rate(request, "auto", 8, 6)
     if limited:
         return limited
+    if not _csrf_ok(request):
+        return JSONResponse({"ok": False, "error": "cross-site request blocked"}, status_code=403)
     body = await _json_body(request)
     mode = str(body.get("mode") or "")
     if mode not in ("sim", "live"):
@@ -2522,7 +2623,7 @@ async def api_auto_mode(request: Request):
             bal = await _burner_sol()
         except Exception:
             return JSONResponse({"ok": False, "error": "could not read burner SOL"}, status_code=502)
-        need = float(auto.config["min_sol_reserve"]) + 0.005
+        need = max(float(auto.config["min_sol_reserve"]), 0.015) + 0.005
         if bal < need:
             return JSONResponse({"ok": False, "error": "burner SOL is below reserve"}, status_code=409)
     auto.switch_mode(mode)
@@ -2538,6 +2639,8 @@ async def api_auto_sim_reset(request: Request):
     limited = _check_rate(request, "auto", 6, 4)
     if limited:
         return limited
+    if not _csrf_ok(request):
+        return JSONResponse({"ok": False, "error": "cross-site request blocked"}, status_code=403)
     auto.reset_sim()
     persist_auto()
     return {"ok": True, "sim_balance": auto.sim_balance, "execution_mode": auto.execution_mode}
@@ -2551,6 +2654,8 @@ async def api_auto_stop(request: Request):
     limited = _check_rate(request, "auto", 10, 6)
     if limited:
         return limited
+    if not _csrf_ok(request):
+        return JSONResponse({"ok": False, "error": "cross-site request blocked"}, status_code=403)
     auto.running = False
     auto.desired_running = False
     auto.event("ctrl", "AUTO BOT PAUSED")
@@ -2566,6 +2671,8 @@ async def api_auto_panic(request: Request):
     limited = _check_rate(request, "auto", 6, 4)
     if limited:
         return limited
+    if not _csrf_ok(request):
+        return JSONResponse({"ok": False, "error": "cross-site request blocked"}, status_code=403)
     auto.running = False
     auto.desired_running = False
     persist_auto()
@@ -2577,9 +2684,12 @@ async def api_auto_panic(request: Request):
             sold.append(mint)
         except Exception as e:
             errors.append(type(e).__name__)
+    body = await _json_body(request)
+    if body.get("fallback_sim", True) and auto.execution_mode == "live":
+        auto.switch_mode("sim")
     auto.event("ctrl", f"PANIC SELL ALL ({len(sold)} closed)")
     persist_auto()
-    return {"ok": True, "sold": len(sold), "errors": errors, "status": auto.status_label()}
+    return {"ok": True, "sold": len(sold), "errors": errors, "status": auto.status_label(), "execution_mode": auto.execution_mode}
 
 
 @app.post("/api/auto/sell")
@@ -2590,6 +2700,8 @@ async def api_auto_sell(request: Request):
     limited = _check_rate(request, "auto", 8, 6)
     if limited:
         return limited
+    if not _csrf_ok(request):
+        return JSONResponse({"ok": False, "error": "cross-site request blocked"}, status_code=403)
     body = await _json_body(request)
     mint = str(body.get("mint") or "")
     if mint not in auto.positions:

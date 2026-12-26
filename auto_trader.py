@@ -211,6 +211,23 @@ def choose_regime(rug_ratio: float, win_rate: float, consecutive_losses: int, tr
     return "NORMAL"
 
 
+LIVE_GAS_FLOOR_SOL = 0.015
+LIVE_HARD_TRADE_CAP_SOL = 0.08
+DUST_TOKEN_AMOUNT = 1.0
+
+
+def net_edge_block(row: Dict[str, Any], mcap_sol: float, buy_sol: float, slippage_pct: float, priority_fee_sol: float) -> Optional[str]:
+    liquidity = float(row.get("v_sol") or row.get("market_cap_sol") or mcap_sol or 0)
+    buy_sol = max(0.005, float(buy_sol or 0.02))
+    if liquidity > 0 and liquidity < max(8.0, buy_sol * 40.0):
+        return "edge below round-trip cost"
+    round_trip_pct = 2.0 + max(0.0, float(slippage_pct)) + (float(priority_fee_sol) / buy_sol) * 100.0
+    expected_edge_pct = max(float(row.get("score") or 0) - 70.0, 0.0) * 0.15
+    if expected_edge_pct and expected_edge_pct < round_trip_pct * 0.35 and liquidity and liquidity < 18:
+        return "edge below round-trip cost"
+    return None
+
+
 def traction_score(row: Dict[str, Any]) -> float:
     samples = int(row.get("trade_samples") or 0)
     if samples < 4:
@@ -437,6 +454,8 @@ class AutoTrader:
             self.total_trades = 0
             self.best_trade_pct = 0.0
             self.day_start_balance = 0.0
+            if self.pause_reason == "daily loss limit reached":
+                self.pause_reason = ""
 
     def sim_trade_count(self) -> int:
         buys = sum(1 for h in self.history if h.get("side") == "buy")
@@ -558,9 +577,15 @@ class AutoTrader:
         params = REGIME_PARAMS[self.regime]
         sized = autopilot_sizing(self.last_balance, float(params["size_mult"]), self.aggression == "aggressive")
         self.config.update(params)
-        self.config["min_sol_reserve"] = sized["min_sol_reserve"]
-        self.config["buy_amount_sol"] = sized["buy_amount_sol"]
-        self.config["buy_amount_ceiling_sol"] = 0.25
+        reserve = float(sized["min_sol_reserve"])
+        if self.execution_mode == "live":
+            reserve = max(reserve, LIVE_GAS_FLOOR_SOL)
+        buy = float(sized["buy_amount_sol"])
+        if self.execution_mode == "live":
+            buy = min(buy, LIVE_HARD_TRADE_CAP_SOL, max(0.0, self.last_balance * 0.20))
+        self.config["min_sol_reserve"] = reserve
+        self.config["buy_amount_sol"] = buy
+        self.config["buy_amount_ceiling_sol"] = LIVE_HARD_TRADE_CAP_SOL if self.execution_mode == "live" else 0.25
         self.config["max_open_positions"] = sized["max_open_positions"]
         start = self.day_start_balance or self.last_balance
         self.config["daily_loss_limit_sol"] = max(0.005, round(start * 0.25, 6))
@@ -797,14 +822,23 @@ class AutoTrader:
         if time.time() < self.pause_until:
             return self.pause_reason or "consecutive-loss cooldown"
         if self.daily_loss_sol >= float(self.config["daily_loss_limit_sol"]):
-            self.running = False
-            self.desired_running = False
             self.pause_reason = "daily loss limit reached"
             return "daily loss limit reached"
+        if self.execution_mode == "live":
+            open_exposure = sum(float(p.get("entry_sol") or 0) for p in self.positions.values())
+            if open_exposure >= max(0.02, sol_balance * 0.6):
+                return "exposure cap"
+            if float(self.config["buy_amount_sol"]) > LIVE_HARD_TRADE_CAP_SOL:
+                return "per-trade cap"
         if len(self.positions) >= int(self.config["max_open_positions"]):
             return "max open positions"
-        need = float(self.config["buy_amount_sol"]) + float(self.config["min_sol_reserve"])
+        reserve = float(self.config["min_sol_reserve"])
+        if self.execution_mode == "live":
+            reserve = max(reserve, LIVE_GAS_FLOOR_SOL)
+        need = float(self.config["buy_amount_sol"]) + reserve
         if sol_balance < need:
+            return "burner SOL below reserve + buy amount"
+        if self.execution_mode == "live" and sol_balance - float(self.config["buy_amount_sol"]) < LIVE_GAS_FLOOR_SOL:
             return "burner SOL below reserve + buy amount"
         return None
 
@@ -853,19 +887,29 @@ class AutoTrader:
         if row.get("copycat"):
             return "copycat launch"
         samples = int(row.get("trade_samples") or 0)
+        unique = int(row.get("unique_buyers") or 0)
+        buys = float(row.get("buys") or 0)
+        sells = float(row.get("sells") or 0)
+        if samples >= 3 and unique and unique < 3:
+            return "few buyers"
+        if unique <= 2 and buys >= 4:
+            return "wash trading"
         if samples >= 4:
-            buys = float(row.get("buys") or 0)
-            sells = float(row.get("sells") or 0)
             if buys / max(sells, 1.0) < 1.2:
                 return "weak buy pressure"
-            if int(row.get("unique_buyers") or 0) < 3:
+            if unique < 3:
                 return "few buyers"
-            if int(row.get("unique_buyers") or 0) <= 1 and buys >= 4:
+            if unique <= 1 and buys >= 4:
                 return "single wallet pump"
             if traction_score(row) < 45:
                 return "weak traction"
-            if int(row.get("unique_buyers") or 0) < 4 and float(row.get("buyer_growth") or 0) <= 0:
+            if unique < 4 and float(row.get("buyer_growth") or 0) <= 0:
                 return "buyers not growing"
+        edge_block = net_edge_block(row, mcap_sol, float(self.config.get("buy_amount_sol") or 0.02),
+                                    float(self.config.get("slippage_pct") or 4.0),
+                                    float(self.config.get("priority_fee_sol") or 0.0001))
+        if edge_block:
+            return edge_block
         if mcap_sol < float(self.config["min_mcap_sol"]) or mcap_sol > float(self.config["max_mcap_sol"]):
             return "mcap window"
         item = self.watch.get(mint)
@@ -999,10 +1043,8 @@ class AutoTrader:
             self.pause_reason = "consecutive-loss cooldown"
             self.event("risk", "Tiga kali rugi beruntun — bot istirahat 5 menit, lalu jalan lagi otomatis")
         if self.daily_loss_sol >= float(self.config["daily_loss_limit_sol"]):
-            self.running = False
-            self.desired_running = False
             self.pause_reason = "daily loss limit reached"
-            self.event("risk", "Batas rugi harian tercapai (25% saldo awal hari ini). Bot berhenti beli dan tetap menjaga posisi terbuka.")
+            self.event("risk", "Batas rugi harian tercapai. Entri baru berhenti sampai hari berikutnya, posisi terbuka tetap dijaga.")
 
     def record_trade(self, side: str, mint: str, symbol: str, signature: str, sol: float, reason: str = "") -> None:
         self.history.append({
@@ -1055,6 +1097,28 @@ class AutoTrader:
             bucket["wins"] = float(bucket.get("wins") or 0) + 1
         else:
             bucket["losses"] = float(bucket.get("losses") or 0) + 1
+
+    def reconcile_holdings(self, held: Dict[str, float], sol_balance: Optional[float] = None) -> Dict[str, int]:
+        added = removed = updated = 0
+        clean = {mint: float(amount) for mint, amount in held.items() if float(amount) >= DUST_TOKEN_AMOUNT}
+        for mint, amount in clean.items():
+            if mint in self.positions:
+                self.positions[mint]["token_amount"] = amount
+                updated += 1
+                continue
+            self.positions[mint] = {
+                "mint": mint, "symbol": mint[:4], "creator": "", "entry_sol": 0.0, "token_amount": amount,
+                "entry_price": 1e-12, "live_price": 0.0, "peak_price": 0.0, "pnl_pct": 0.0, "peak_pnl_pct": 0.0,
+                "opened_at": time.time(), "partial_tp_done": False, "second_tp_done": False, "reconciled": True,
+            }
+            added += 1
+        for mint in list(self.positions.keys()):
+            if mint not in clean:
+                self.positions.pop(mint, None)
+                removed += 1
+        if sol_balance is not None:
+            self.last_balance = float(sol_balance)
+        return {"added": added, "removed": removed, "updated": updated}
 
     def block_creator(self, creator: str) -> None:
         if creator:
