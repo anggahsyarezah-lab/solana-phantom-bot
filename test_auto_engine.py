@@ -382,6 +382,39 @@ class AutoEngineTest(unittest.TestCase):
         throttled = bot.conviction_size(0.02, {"score": 94, "unique_buyers": 6})
         self.assertLess(throttled, big)
 
+    def test_stop_exit_starts_mint_cooldown(self) -> None:
+        bot = AutoTrader()
+        mint = "MintCool111111111111111111111111111"
+        bot.open_position(mint, "CD", 0.02, 1.0, 1)
+        bot.close_position(mint, 0.01, "Hard Stop Loss", 100.0)
+        row = {"verdict": "PASSED", "score": 90, "bonding_pct": 20, "creator": "Dev"}
+        self.assertEqual(bot.entry_ready(mint, row, 1.0, 30), "mint cooldown")
+
+    def test_sell_spike_tightens_trail_after_break_even(self) -> None:
+        bot = AutoTrader()
+        mint = "MintTrailWide1111111111111111111111"
+        bot.open_position(mint, "TW", 0.02, 1.0, 1)
+        bot.positions[mint]["exit_flags"] = {"healthy_runner": True}
+        bot.mark_price(mint, 1.30)
+        bot.mark_price(mint, 1.14)
+        self.assertIsNone(bot.exit_signal(mint))
+        bot.positions[mint]["exit_flags"] = {"sell_spike": True}
+        self.assertEqual(bot.exit_signal(mint)["reason"], "Trailing Stop")
+
+    def test_token_safety_gate_rejects_freeze_authority(self) -> None:
+        bot = AutoTrader()
+        bot.config["min_analyst_score"] = 70
+        row = {"verdict": "PASSED", "score": 90, "bonding_pct": 20, "creator": "Dev",
+               "goplus": {"status": "ok", "risky": True, "flags": ["freeze authority active"]}}
+        self.assertEqual(bot.entry_ready("MintSafe", row, 1.0, 30), "token safety gate")
+
+    def test_fill_telemetry_averages(self) -> None:
+        bot = AutoTrader()
+        bot.record_fill(120, 4.0, 1.5, 0.4)
+        bot.record_fill(80, 4.0, 2.5, 0.6)
+        self.assertAlmostEqual(bot.avg_fill_latency_ms, 100.0, places=1)
+        self.assertAlmostEqual(bot.avg_actual_slippage_pct, 2.0, places=2)
+
     def test_dip_reclaim_allows_second_wave_entry(self) -> None:
         from auto_trader import dip_reclaim_ready
         prices = [1.00, 1.12, 1.28, 1.18, 1.10, 1.16, 1.22]

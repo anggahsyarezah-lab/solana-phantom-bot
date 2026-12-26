@@ -751,6 +751,13 @@ class Bot:
                 "readiness": readiness_score(auto.ledgers["sim"] if auto.execution_mode != "sim" else auto._ledger_snapshot()),
                 "preflight": preflight_status(),
                 "closed_trades": _closed_trades_public(),
+                "portfolio_stats": _portfolio_stats_public(),
+            },
+            "owner": {
+                "linked": bool(owner_wallet()),
+                "short": _short_wallet(owner_wallet()),
+                "label": auto.owner_label or "",
+                "wallet": owner_wallet() or "",
             },
             "filters": filters.s.to_dict(),
             "check_names": CHECK_NAMES,
@@ -818,6 +825,76 @@ def _closed_trades_public() -> List[Dict[str, Any]]:
         if len(out) >= 8:
             break
     return out
+
+
+def _short_wallet(pubkey: str) -> str:
+    pubkey = str(pubkey or "")
+    if len(pubkey) < 10:
+        return pubkey
+    return pubkey[:4] + "..." + pubkey[-4:]
+
+
+def _portfolio_stats_public() -> Dict[str, Any]:
+    stats = auto.portfolio_stats()
+    curve = [round(sol_to_idr(float(x), bot.sol_usd, bot.usd_idr), 0) for x in stats.get("equity_curve") or []]
+    return {
+        "best_idr": round(sol_to_idr(float(stats.get("best_sol") or 0), bot.sol_usd, bot.usd_idr), 0),
+        "worst_idr": round(sol_to_idr(float(stats.get("worst_sol") or 0), bot.sol_usd, bot.usd_idr), 0),
+        "avg_win_idr": round(sol_to_idr(float(stats.get("avg_win_sol") or 0), bot.sol_usd, bot.usd_idr), 0),
+        "avg_loss_idr": round(sol_to_idr(float(stats.get("avg_loss_sol") or 0), bot.sol_usd, bot.usd_idr), 0),
+        "win_streak": int(stats.get("win_streak") or 0),
+        "equity_curve_idr": curve,
+        "avg_fill_latency_ms": round(float(getattr(auto, "avg_fill_latency_ms", 0) or 0), 0),
+        "avg_actual_slippage_pct": round(float(getattr(auto, "avg_actual_slippage_pct", 0) or 0), 2),
+    }
+
+
+def token_safety_block(mint: str, row: Optional[Dict[str, Any]] = None) -> Optional[str]:
+    info = bot.tokens.get(mint) or {}
+    gp = info.get("goplus") or {}
+    row = row or info.get("row") or {}
+    flags = [str(x).lower() for x in (gp.get("flags") or [])]
+    if gp.get("status") == "ok" and gp.get("risky"):
+        return "token safety gate"
+    if any("mint authority" in f or "freeze authority" in f or "non-transferable" in f or "transfer hook" in f for f in flags):
+        return "token safety gate"
+    top10 = row.get("top10_holder_pct")
+    if top10 is not None and float(top10) >= 40.0:
+        return "holder concentration"
+    if row.get("holder_warning") or row.get("sniper_risk"):
+        return "token safety gate"
+    return None
+
+
+async def pretrade_quote_ok(mint: str, amount_sol: float, slippage: float) -> Optional[str]:
+    amount_raw = int(float(amount_sol) * LAMPORTS)
+    if amount_raw <= 0:
+        return "invalid quote size"
+    last_err = "quote unavailable"
+    for base in JUPITER_BASES:
+        try:
+            q = await asyncio.to_thread(
+                _http,
+                f"{base}/quote?inputMint={SOL_MINT}&outputMint={mint}&amount={amount_raw}&slippageBps={int(max(1, slippage * 100))}",
+                None,
+                8.0,
+            )
+            if not isinstance(q, dict) or not q.get("outAmount"):
+                raise RuntimeError("empty quote")
+            impact = float(q.get("priceImpactPct") or 0)
+            if impact > 8.0:
+                return "price impact too high"
+            return None
+        except Exception as e:
+            last_err = type(e).__name__
+            continue
+    info = bot.tokens.get(mint) or {}
+    v_sol = float((info.get("row") or {}).get("v_sol") or 0)
+    if v_sol > 0 and float(amount_sol) / v_sol > 0.08:
+        return "price impact too high"
+    if v_sol > 0:
+        return None
+    return last_err
 
 
 def _sim_equity_sol() -> float:
@@ -1530,7 +1607,14 @@ async def auto_engine_loop() -> None:
                 if price > 0:
                     auto.mark_price(mint, price)
                 row = (info or {}).get("row") or {}
-                pos["exit_flags"] = {"dev_sold": bool(row.get("dev_sold")), "sell_cascade": bool(row.get("sell_cascade"))}
+                buys = float(row.get("buys") or 0)
+                sells = float(row.get("sells") or 0)
+                pos["exit_flags"] = {
+                    "dev_sold": bool(row.get("dev_sold")),
+                    "sell_cascade": bool(row.get("sell_cascade")),
+                    "sell_spike": sells >= 4 and sells > buys,
+                    "healthy_runner": int(row.get("unique_buyers") or 0) >= 4 and buys >= sells * 1.3,
+                }
                 signal = auto.exit_signal(mint)
                 if signal and (auto.execution_mode == "sim" or secrets_ready()):
                     try:
@@ -1572,6 +1656,7 @@ async def auto_engine_loop() -> None:
                     row["unique_buyers"] = row.get("unique_buyers") or 0
                     row["buyer_growth"] = row.get("buyer_growth") or 0
                     row["dev_sold"] = bool(row.get("dev_sold"))
+                    row["goplus"] = info.get("goplus") or {}
                     row["copycat"] = bool(row.get("duplicate") or row.get("copycat"))
                     row["price_hist"] = [p[1] for p in (info.get("hist") or [])[-8:]]
                     auto.tokens_seen += 1
@@ -1592,8 +1677,13 @@ async def auto_engine_loop() -> None:
                 amount = float(auto.config["buy_amount_ceiling_sol"])
             if amount < 0.005:
                 continue
+            safety = token_safety_block(mint, row)
+            if safety:
+                auto.note_skip(mint, str(row.get("symbol") or "?"), safety)
+                continue
             if auto.execution_mode == "sim":
                 auto.apply_sim_buy(amount, mint)
+                auto.record_fill(0.0, float(auto.config.get("slippage_pct") or 4.0), float(auto.config.get("slippage_pct") or 4.0) * 0.5)
                 auto.open_position(mint, str(row.get("symbol") or "?"), amount, price, 0.0, str(row.get("creator") or ""))
                 auto.positions[mint]["entry_score"] = float(row.get("score") or 0)
                 auto.positions[mint]["score"] = float(row.get("score") or 0)
@@ -1610,7 +1700,17 @@ async def auto_engine_loop() -> None:
                         continue
                 except Exception:
                     pass
+                quote_block = await pretrade_quote_ok(mint, amount, float(auto.config.get("slippage_pct") or 4.0))
+                if quote_block:
+                    auto.note_skip(mint, str(row.get("symbol") or "?"), quote_block)
+                    continue
+                t0 = time.time()
+                expected_px = float(price or 0)
                 sig = await _execute_swap("buy", mint, amount, True)
+                latency_ms = (time.time() - t0) * 1000.0
+                live_px = float((bot.tokens.get(mint) or {}).get("price_sol") or expected_px or 0)
+                actual_slip = abs(live_px / expected_px - 1.0) * 100.0 if expected_px > 0 and live_px > 0 else 0.0
+                auto.record_fill(latency_ms, float(auto.config.get("slippage_pct") or 4.0), actual_slip)
                 auto.open_position(mint, str(row.get("symbol") or "?"), amount, price, 0.0, str(row.get("creator") or ""))
                 auto.record_trade("buy", mint, str(row.get("symbol") or "?"), sig, amount, "entry")
                 auto.event("tx", f"bought via {sig[:8]}…")
@@ -1863,12 +1963,14 @@ def preflight_status() -> Dict[str, Any]:
         and float(ready.get("max_drawdown_pct") or 0) <= 20
     )
     firewall_ok = True
+    execution_ok = float(getattr(auto, "avg_actual_slippage_pct", 0) or 0) <= 8.0
     checks = {
         "feed_ok": feed_ok,
         "rpc_ok": rpc_ok,
         "gas_ok": gas_ok,
         "track_record_ok": track_ok,
         "firewall_ok": firewall_ok,
+        "execution_ok": execution_ok,
     }
     return {
         **checks,
@@ -1880,6 +1982,7 @@ def preflight_status() -> Dict[str, Any]:
             {"name": "Burner Wallet & Gas Reserve OK", "ok": gas_ok},
             {"name": "SIM Track Record Gate", "ok": track_ok},
             {"name": "Risk Firewall Active", "ok": firewall_ok},
+            {"name": "Fill Slippage OK", "ok": execution_ok},
         ],
     }
 
@@ -1924,6 +2027,63 @@ async def api_health():
 @app.get("/healthz")
 async def healthz():
     return {"ok": True, "auto_running": bool(auto.running), "uptime_s": int(time.time() - SERVER_STARTED)}
+
+
+SNS_CACHE: Dict[str, Dict[str, Any]] = {}
+
+
+def lookup_sns_name(pubkey: str) -> str:
+    cached = SNS_CACHE.get(pubkey)
+    if cached and time.time() - float(cached.get("t") or 0) < 3600:
+        return str(cached.get("name") or "")
+    name = ""
+    for url in (
+        f"https://sns-sdk-proxy.bonfida.workers.dev/favorite-domain/{pubkey}",
+        f"https://sns-api.bonfida.com/v2/user/fav-domain/{pubkey}",
+    ):
+        try:
+            data = _http(url, None, 4.0)
+            if isinstance(data, dict):
+                raw = data.get("result") or data.get("domain") or data.get("favorite") or ""
+                if isinstance(raw, dict):
+                    raw = raw.get("domain") or raw.get("name") or ""
+                name = str(raw or "").strip()
+                if name and not name.endswith(".sol"):
+                    name += ".sol"
+                if name:
+                    break
+        except Exception:
+            continue
+    SNS_CACHE[pubkey] = {"t": time.time(), "name": name}
+    return name
+
+
+@app.get("/api/sns/{pubkey}")
+async def api_sns(pubkey: str, request: Request):
+    limited = _check_rate(request, "sns", 20, 12)
+    if limited:
+        return limited
+    if not valid_pubkey(pubkey):
+        return JSONResponse({"ok": False, "error": "invalid public key"}, status_code=400)
+    name = await asyncio.to_thread(lookup_sns_name, pubkey)
+    return {"ok": True, "name": name, "short": _short_wallet(pubkey)}
+
+
+@app.post("/api/profile/label")
+async def api_profile_label(request: Request):
+    wallet, err = _require_owner(request)
+    if err:
+        return err
+    limited = _check_rate(request, "auto", 10, 6)
+    if limited:
+        return limited
+    if not _csrf_ok(request):
+        return JSONResponse({"ok": False, "error": "cross-site request blocked"}, status_code=403)
+    body = await _json_body(request)
+    label = re.sub(r"[<>]", "", str(body.get("label") or "")).strip()[:32]
+    auto.owner_label = label
+    persist_auto()
+    return {"ok": True, "label": auto.owner_label}
 
 
 @app.get("/api/auth/me")

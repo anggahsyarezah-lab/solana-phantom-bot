@@ -55,6 +55,10 @@
   .pill.off{color:var(--red);border-color:rgba(255,59,92,.35)}
   .pill.off .dot{background:var(--red);box-shadow:none}
   .preflight div{padding:4px 0;border-bottom:1px solid rgba(61,231,255,.08);font-size:12px}
+  .identity{margin-bottom:8px}
+  .idrow{display:flex;align-items:center;gap:6px}
+  .idrow b{font-size:14px}
+  .identity button{border:1px solid #163044;border-radius:8px;padding:3px 8px;font-size:11px}
   .tradelist .trow{display:grid;grid-template-columns:58px 1fr 52px;gap:6px;align-items:center;padding:6px 0;border-bottom:1px solid rgba(61,231,255,.08);font-size:11px}
   .tradelist .why{color:var(--muted);font-size:10px}
   .preflight .ok{color:var(--green)} .preflight .bad{color:var(--amber)}
@@ -279,6 +283,19 @@
   <div class="hudgrid">
     <section class="hud" id="walletHud">
       <h3>WALLET</h3>
+      <div id="walletIdentity" class="identity">
+        <div class="idrow"><b id="acctName">Phantom Account</b><button id="editAcct" title="Edit nama">✎</button></div>
+        <div class="meta" id="acctAddr">Belum tertaut</div>
+        <div class="autorow" style="margin-top:6px">
+          <span class="pill sim" id="acctStatus">BELUM TERHUBUNG</span>
+          <button id="copyAcct">Copy</button>
+          <button id="linkPhantom" class="g">Login / Hubungkan Phantom</button>
+        </div>
+        <div class="meta" id="acctBal">SOL —</div>
+        <svg id="eqSpark" viewBox="0 0 160 36" width="100%" height="36" aria-hidden="true"></svg>
+        <div class="meta" id="portStats">Best — · Worst — · Avg win — · Avg loss — · Streak 0</div>
+        <div class="meta" id="fillStats">Fill latency — · slippage —</div>
+      </div>
       <div class="mono" id="hudEquity">—</div>
       <div class="meter"><i id="barActive" style="width:0%"></i></div>
       <div class="meta" id="hudActive">ACTIVE —</div>
@@ -731,7 +748,79 @@ function applyState(d){
   if (d.filters) $("bondMin").style.left = Math.max(0, Math.min(100, d.filters.min_bonding_pct||0)) + "%";
 }
 
+function savedIdentity(){
+  try { return JSON.parse(localStorage.getItem("apx_phantom_identity") || "null"); } catch(e){ return null; }
+}
+function rememberIdentity(pubkey, label, sns){
+  if (!pubkey) return;
+  const labels = JSON.parse(localStorage.getItem("apx_wallet_labels") || "{}");
+  if (label) labels[pubkey] = label;
+  localStorage.setItem("apx_wallet_labels", JSON.stringify(labels));
+  localStorage.setItem("apx_phantom_identity", JSON.stringify({pubkey, label: labels[pubkey] || label || "", sns: sns || "", saved_at: Date.now()}));
+}
+function accountLabel(pubkey, d){
+  const labels = JSON.parse(localStorage.getItem("apx_wallet_labels") || "{}");
+  const owner = (d && d.owner) || {};
+  if (pubkey && labels[pubkey]) return labels[pubkey];
+  if (owner.wallet && pubkey === owner.wallet && owner.label) return owner.label;
+  const saved = savedIdentity();
+  if (saved && saved.pubkey === pubkey && saved.sns) return saved.sns;
+  if (saved && saved.pubkey === pubkey && saved.label) return saved.label;
+  return "Phantom Account";
+}
+async function resolveSns(pubkey){
+  if (!pubkey) return "";
+  try{
+    const r = await api("/api/sns/" + encodeURIComponent(pubkey));
+    if (r.ok && r.data && r.data.name){
+      const saved = savedIdentity() || {};
+      rememberIdentity(pubkey, accountLabel(pubkey, state.data), r.data.name);
+      return r.data.name;
+    }
+  }catch(e){}
+  return "";
+}
+function paintSpark(points){
+  const svg = $("eqSpark"); if (!svg) return;
+  const vals = (points || []).map(Number).filter(v => v > 0);
+  if (vals.length < 2){ svg.innerHTML = ""; return; }
+  const min = Math.min.apply(null, vals), max = Math.max.apply(null, vals);
+  const span = Math.max(1, max - min);
+  const d = vals.map((v, i) => {
+    const x = (i / (vals.length - 1)) * 160;
+    const y = 32 - ((v - min) / span) * 28;
+    return (i ? "L" : "M") + x.toFixed(1) + " " + y.toFixed(1);
+  }).join(" ");
+  svg.innerHTML = '<path d="' + d + '" fill="none" stroke="#3de7ff" stroke-width="1.6"/>';
+}
+function paintWalletIdentity(d){
+  const ph = state.phantom || {};
+  const saved = savedIdentity() || {};
+  const owner = (d && d.owner) || {};
+  const pubkey = ph.pubkey || saved.pubkey || "";
+  const linked = !!pubkey;
+  const name = linked ? accountLabel(pubkey, d) : (owner.label || (owner.linked ? "Owner Phantom" : "Phantom Account"));
+  if ($("acctName")) $("acctName").textContent = name;
+  if ($("acctAddr")) $("acctAddr").textContent = linked ? short(pubkey) : (owner.short ? ("Owner " + owner.short) : "Belum tertaut");
+  if ($("acctStatus")) {
+    $("acctStatus").textContent = ph.pubkey ? (state.signedIn ? "PHANTOM TERHUBUNG" : "PHANTOM TERTAUT") : (owner.linked ? "OWNER TERTAUT" : "BELUM TERHUBUNG");
+    $("acctStatus").className = (ph.pubkey || owner.linked) ? "pill live" : "pill sim";
+  }
+  if ($("linkPhantom")) $("linkPhantom").style.display = ph.pubkey ? "none" : "";
+  const rate = solIdr(d || {});
+  if ($("acctBal")) {
+    if (ph.sol != null) $("acctBal").textContent = ph.sol.toFixed(4) + " SOL · " + fmtIdr(ph.sol * rate);
+    else if (owner.linked) $("acctBal").textContent = "Hubungkan Phantom untuk saldo on-chain";
+    else $("acctBal").textContent = "SOL —";
+  }
+  const stats = ((d || {}).auto || {}).portfolio_stats || {};
+  if ($("portStats")) $("portStats").textContent = "Best " + fmtIdrSigned(stats.best_idr || 0) + " · Worst " + fmtIdrSigned(stats.worst_idr || 0) + " · Avg win " + fmtIdr(stats.avg_win_idr || 0, true) + " · Avg loss " + fmtIdr(stats.avg_loss_idr || 0, true) + " · Streak " + (stats.win_streak || 0);
+  if ($("fillStats")) $("fillStats").textContent = "Fill latency " + Math.round(stats.avg_fill_latency_ms || 0) + " ms · slippage " + Number(stats.avg_actual_slippage_pct || 0).toFixed(2) + "%";
+  paintSpark(stats.equity_curve_idr || []);
+  if (linked) rememberIdentity(pubkey, name === "Phantom Account" ? "" : name, saved.sns || "");
+}
 function renderHud(d){
+  paintWalletIdentity(d);
   const auto = d.auto || {};
   const ready = auto.readiness || {};
   const rate = solIdr(d);
@@ -1035,6 +1124,8 @@ async function connectPhantom(){
     const resp = await provider.connect();
     state.phantom.provider = provider;
     state.phantom.pubkey = (resp && resp.publicKey ? resp.publicKey : provider.publicKey).toString();
+    rememberIdentity(state.phantom.pubkey, "", "");
+    resolveSns(state.phantom.pubkey);
     setMode("PHANTOM");
     await refreshAuthState();
     await fetchBalance();
@@ -1050,6 +1141,27 @@ $("walletBtn").onclick = () => {
   if (state.phantom.pubkey){ setMode(state.mode === "PHANTOM" ? "SIM" : "PHANTOM"); fetchBalance(); }
   else connectPhantom();
 };
+if ($("linkPhantom")) $("linkPhantom").onclick = () => connectPhantom();
+if ($("copyAcct")) $("copyAcct").onclick = async () => {
+  const saved = savedIdentity() || {};
+  const pk = state.phantom.pubkey || saved.pubkey || ((state.data || {}).owner || {}).wallet || "";
+  if (!pk){ toast("Belum ada akun Phantom"); return; }
+  try{ await navigator.clipboard.writeText(pk); toast("Alamat Phantom disalin"); }catch(e){ toast(pk); }
+};
+if ($("editAcct")) $("editAcct").onclick = async () => {
+  const saved = savedIdentity() || {};
+  const pk = state.phantom.pubkey || saved.pubkey || "";
+  if (!pk){ toast("Hubungkan Phantom dulu"); return; }
+  const next = prompt("Nama akun Phantom", accountLabel(pk, state.data));
+  if (next == null) return;
+  const label = String(next).trim().slice(0, 32);
+  rememberIdentity(pk, label, saved.sns || "");
+  if (state.signedIn) {
+    const owner = ((state.data || {}).owner || {}).wallet;
+    if (owner && owner === pk) await post("/api/profile/label", { label });
+  }
+  paintWalletIdentity(state.data || {});
+};
 function initPhantom(){
   const provider = getProvider();
   state.phantom.detected = !!provider;
@@ -1060,6 +1172,8 @@ function initPhantom(){
     // silently reconnect if previously trusted
     provider.connect({ onlyIfTrusted: true }).then(async (resp) => {
       state.phantom.pubkey = (resp && resp.publicKey ? resp.publicKey : provider.publicKey).toString();
+      rememberIdentity(state.phantom.pubkey, "", "");
+      resolveSns(state.phantom.pubkey).then(() => paintWalletIdentity(state.data || {}));
       refreshWalletBtn();
       await refreshAuthState();
       await fetchBalance();
@@ -1068,8 +1182,9 @@ function initPhantom(){
     }).catch(() => {});
   }
   refreshWalletBtn();
+  paintWalletIdentity(state.data || {});
 }
-setTimeout(() => { refreshAuthState(); initPhantom(); }, 300);
+setTimeout(() => { refreshAuthState(); initPhantom(); paintWalletIdentity(state.data || {}); }, 300);
 setInterval(fetchBalance, 20000);
 
 function b64ToBytes(b64){ const bin = atob(b64); const out = new Uint8Array(bin.length); for (let i=0;i<bin.length;i++) out[i] = bin.charCodeAt(i); return out; }

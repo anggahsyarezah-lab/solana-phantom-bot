@@ -493,6 +493,11 @@ class AutoTrader:
         self.creator_blocklist: Set[str] = set()
         self.learn_buckets: Dict[str, Dict[str, float]] = {}
         self.aggression = "aggressive"
+        self.owner_label = ""
+        self.equity_curve: List[float] = []
+        self.fill_log: List[Dict[str, Any]] = []
+        self.avg_fill_latency_ms = 0.0
+        self.avg_actual_slippage_pct = 0.0
         self._load_ledger("sim")
 
     def event(self, kind: str, text: str) -> None:
@@ -652,6 +657,8 @@ class AutoTrader:
         for p in self.positions.values():
             unreal += float(p.get("entry_sol") or 0) * float(p.get("pnl_pct") or 0) / 100.0
         equity = (self.sim_balance if self.execution_mode == "sim" else self.last_balance) + unreal
+        self.equity_curve.append(round(equity, 6))
+        self.equity_curve = self.equity_curve[-80:]
         self.peak_equity = max(self.peak_equity, equity)
         if self.peak_equity > 0:
             dd = (self.peak_equity - equity) / self.peak_equity * 100.0
@@ -785,6 +792,9 @@ class AutoTrader:
             "learn_buckets": self.learn_buckets,
             "aggression": self.aggression,
             "sim_idr_epoch": int(self.sim_idr_epoch or 0),
+            "owner_label": self.owner_label,
+            "equity_curve": self.equity_curve[-80:],
+            "fill_log": self.fill_log[-40:],
             "ledgers": {
                 "sim": self._ledger_snapshot() if self.execution_mode == "sim" else self.ledgers["sim"],
                 "live": self._ledger_snapshot() if self.execution_mode == "live" else self.ledgers["live"],
@@ -836,6 +846,12 @@ class AutoTrader:
         profile = str(payload.get("aggression") or "aggressive")
         self.aggression = profile if profile in ("aggressive", "balanced") else "aggressive"
         self.sim_idr_epoch = int(payload.get("sim_idr_epoch") or 0)
+        self.owner_label = str(payload.get("owner_label") or "")[:32]
+        curve = payload.get("equity_curve") or []
+        self.equity_curve = [float(x) for x in curve[-80:]] if isinstance(curve, list) else []
+        fills = payload.get("fill_log") or []
+        self.fill_log = fills[-40:] if isinstance(fills, list) else []
+        self._refresh_fill_averages()
         ledgers = payload.get("ledgers")
         if isinstance(ledgers, dict) and isinstance(ledgers.get("sim"), dict) and isinstance(ledgers.get("live"), dict):
             self.ledgers = {"sim": ledgers["sim"], "live": ledgers["live"]}
@@ -985,6 +1001,12 @@ class AutoTrader:
             return "anti-rug flag"
         if row.get("dev_sold"):
             return "dev sold early"
+        gp = row.get("goplus") or {}
+        if gp.get("status") == "ok" and gp.get("risky"):
+            return "token safety gate"
+        flags = " ".join(str(x).lower() for x in (gp.get("flags") or []))
+        if "mint authority" in flags or "freeze authority" in flags:
+            return "token safety gate"
         if float(row.get("dev_buy_pct") or 0) > 8.0:
             return "dev buy too large"
         if row.get("copycat"):
@@ -1092,6 +1114,10 @@ class AutoTrader:
             trail = min(trail, 9.0)
         elif peak >= BE_ARM_PCT or p.get("partial_tp_done"):
             trail = min(trail, 12.0)
+        if p.get("be_armed") and info_flags.get("healthy_runner") and not info_flags.get("sell_spike"):
+            trail = max(trail, 14.0)
+        if info_flags.get("sell_spike"):
+            trail = min(trail, 6.0)
         if pnl > 0 and peak > 0:
             peak_price = float(p.get("peak_price") or 0)
             live = float(p.get("live_price") or 0)
@@ -1156,8 +1182,11 @@ class AutoTrader:
             p["entry_sol"] = float(p["entry_sol"]) * (1.0 - frac)
             p["token_amount"] = float(p.get("token_amount") or 0) * (1.0 - frac)
         self.event("sell", f"Jual ${p['symbol']}: {reason} · hasil {pnl:+.4f} SOL")
+        if frac >= 0.999:
+            self.traded[mint] = time.time()
         if pnl < 0 and ("Stop" in reason or "Rug" in reason or "Hold" in reason or "Emergency" in reason or "dump" in reason.lower()):
             self.block_creator(str(p.get("creator") or ""))
+            self.traded[mint] = time.time()
         self.mark_equity()
         if self.consecutive_losses >= int(self.config["consecutive_loss_limit"]):
             self.pause_until = time.time() + float(self.config["consecutive_loss_pause_sec"])
@@ -1181,6 +1210,45 @@ class AutoTrader:
             row["reason"] = closed.get("reason") or reason
         self.history.append(row)
         self.history = self.history[-100:]
+
+    def record_fill(self, latency_ms: float, expected_slip_pct: float, actual_slip_pct: float, impact_pct: float = 0.0) -> None:
+        self.fill_log.append({
+            "t": time.time(),
+            "latency_ms": round(float(latency_ms), 1),
+            "expected_slip_pct": round(float(expected_slip_pct), 2),
+            "actual_slip_pct": round(float(actual_slip_pct), 2),
+            "impact_pct": round(float(impact_pct), 2),
+        })
+        self.fill_log = self.fill_log[-40:]
+        self._refresh_fill_averages()
+
+    def _refresh_fill_averages(self) -> None:
+        if not self.fill_log:
+            self.avg_fill_latency_ms = 0.0
+            self.avg_actual_slippage_pct = 0.0
+            return
+        self.avg_fill_latency_ms = sum(float(x.get("latency_ms") or 0) for x in self.fill_log) / len(self.fill_log)
+        self.avg_actual_slippage_pct = sum(float(x.get("actual_slip_pct") or 0) for x in self.fill_log) / len(self.fill_log)
+
+    def portfolio_stats(self) -> Dict[str, Any]:
+        sells = [h for h in self.history if h.get("side") == "sell" and h.get("pnl_sol") is not None]
+        pnls = [float(h.get("pnl_sol") or 0) for h in sells]
+        wins = [x for x in pnls if x > 0]
+        losses = [x for x in pnls if x < 0]
+        streak = 0
+        for pnl in reversed(pnls):
+            if pnl > 0:
+                streak += 1
+            else:
+                break
+        return {
+            "best_sol": round(max(pnls), 6) if pnls else 0.0,
+            "worst_sol": round(min(pnls), 6) if pnls else 0.0,
+            "avg_win_sol": round(sum(wins) / len(wins), 6) if wins else 0.0,
+            "avg_loss_sol": round(sum(losses) / len(losses), 6) if losses else 0.0,
+            "win_streak": streak,
+            "equity_curve": list(self.equity_curve[-40:]),
+        }
 
     def conviction_size(self, base: float, row: Dict[str, Any]) -> float:
         score = float(row.get("score") or 0) + self.learned_adjust(row)

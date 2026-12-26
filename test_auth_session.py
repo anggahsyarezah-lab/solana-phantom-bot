@@ -61,6 +61,9 @@ class AuthSessionTest(unittest.TestCase):
         self.assertNotIn("signMessage", init)
         self.assertNotIn("signInWithPhantom", init)
         self.assertIn("Login dengan Phantom", html)
+        self.assertIn("onlyIfTrusted", html)
+        self.assertIn("PHANTOM TERHUBUNG", html)
+        self.assertNotIn("bukan uang asli", html)
         ensure = html.split("async function ensureSignedIn()", 1)[1].split("async function signInWithPhantom()", 1)[0]
         self.assertNotIn("signMessage", ensure)
 
