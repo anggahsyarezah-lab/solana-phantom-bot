@@ -158,7 +158,7 @@ def readiness_score(ledger: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def autopilot_sizing(balance: float, size_mult: float = 1.0) -> Dict[str, Any]:
+def autopilot_sizing(balance: float, size_mult: float = 1.0, aggressive: bool = False) -> Dict[str, Any]:
     balance = max(0.0, float(balance))
     if balance >= 0.05:
         reserve = 0.015
@@ -171,7 +171,20 @@ def autopilot_sizing(balance: float, size_mult: float = 1.0) -> Dict[str, Any]:
     buy = max(0.005, min(0.25, buy)) if tradable >= 0.005 else 0.0
     if buy > tradable:
         buy = tradable
-    if tradable < 0.08:
+    if aggressive:
+        if tradable < 0.06:
+            max_pos = 2
+        elif tradable < 0.20:
+            max_pos = 3
+        elif tradable < 0.60:
+            max_pos = 4
+        else:
+            max_pos = 5
+        buy = tradable * 0.12 * max(0.1, float(size_mult))
+        buy = max(0.005, min(0.25, buy)) if tradable >= 0.005 else 0.0
+        if buy > tradable:
+            buy = tradable
+    elif tradable < 0.08:
         max_pos = 1
     elif tradable < 0.25:
         max_pos = 2
@@ -400,6 +413,8 @@ class AutoTrader:
         self.peak_equity = SIM_START_SOL
         self.max_drawdown_pct = 0.0
         self.creator_blocklist: Set[str] = set()
+        self.learn_buckets: Dict[str, Dict[str, float]] = {}
+        self.aggression = "aggressive"
         self._load_ledger("sim")
 
     def event(self, kind: str, text: str) -> None:
@@ -525,7 +540,7 @@ class AutoTrader:
             self.event("regime", f"Switched to {nxt} mode")
             self.regime = nxt
         params = REGIME_PARAMS[self.regime]
-        sized = autopilot_sizing(self.last_balance, float(params["size_mult"]))
+        sized = autopilot_sizing(self.last_balance, float(params["size_mult"]), self.aggression == "aggressive")
         self.config.update(params)
         self.config["min_sol_reserve"] = sized["min_sol_reserve"]
         self.config["buy_amount_sol"] = sized["buy_amount_sol"]
@@ -538,6 +553,16 @@ class AutoTrader:
         self.config["priority_fee_sol"] = self.priority_fee_live
         self.config["consecutive_loss_limit"] = 3
         self.config["consecutive_loss_pause_sec"] = 300.0
+        if self.aggression == "aggressive":
+            self.config["confirm_sec"] = 3.0
+            self.config["min_momentum"] = 0.15
+            self.config["min_analyst_score"] = min(float(self.config["min_analyst_score"]), 72.0)
+            self.config["partial_tp_pct"] = min(float(self.config["partial_tp_pct"]), 28.0)
+            self.config["trailing_stop_pct"] = min(float(self.config.get("trailing_stop_pct") or 15), 10.0)
+            self.config["stop_loss_pct"] = min(float(self.config["stop_loss_pct"]), 12.0)
+        else:
+            self.config["confirm_sec"] = 8.0
+            self.config["min_momentum"] = 0.4
 
     def bump_fees(self) -> None:
         self.slippage_bps_live = min(800.0, self.slippage_bps_live + 150.0)
@@ -615,6 +640,8 @@ class AutoTrader:
             "priority_fee_live": self.priority_fee_live,
             "execution_mode": self.execution_mode,
             "creator_blocklist": sorted(self.creator_blocklist),
+            "learn_buckets": self.learn_buckets,
+            "aggression": self.aggression,
             "ledgers": {
                 "sim": self._ledger_snapshot() if self.execution_mode == "sim" else self.ledgers["sim"],
                 "live": self._ledger_snapshot() if self.execution_mode == "live" else self.ledgers["live"],
@@ -661,6 +688,10 @@ class AutoTrader:
         self.slippage_bps_live = float(payload.get("slippage_bps_live") or BASE_SLIPPAGE_BPS)
         self.priority_fee_live = float(payload.get("priority_fee_live") or BASE_PRIORITY_FEE_SOL)
         self.creator_blocklist = set(payload.get("creator_blocklist") or [])
+        buckets = payload.get("learn_buckets") or {}
+        self.learn_buckets = buckets if isinstance(buckets, dict) else {}
+        profile = str(payload.get("aggression") or "aggressive")
+        self.aggression = profile if profile in ("aggressive", "balanced") else "aggressive"
         ledgers = payload.get("ledgers")
         if isinstance(ledgers, dict) and isinstance(ledgers.get("sim"), dict) and isinstance(ledgers.get("live"), dict):
             self.ledgers = {"sim": ledgers["sim"], "live": ledgers["live"]}
@@ -726,6 +757,7 @@ class AutoTrader:
             "autopilot": self.autopilot,
             "auto_skim_profit": self.auto_skim_profit,
             "regime": self.regime,
+            "aggression": self.aggression,
             "pilot_summary": self.pilot_summary(),
             "rug_ratio": round(self.rug_ratio, 3),
             "day_start_balance": round(self.day_start_balance, 6),
@@ -789,7 +821,8 @@ class AutoTrader:
             return "creator cooldown"
         if row.get("verdict") != "PASSED":
             return "not passed"
-        if float(row.get("score") or 0) < float(self.config["min_analyst_score"]):
+        score = float(row.get("score") or 0) + self.learned_adjust(row)
+        if score < float(self.config["min_analyst_score"]):
             return "score below minimum"
         bonding = float(row.get("bonding_pct") or 0)
         if bonding < float(self.config["min_bonding_pct"]) or bonding > float(self.config["max_bonding_pct"]):
@@ -799,6 +832,8 @@ class AutoTrader:
             return "anti-rug flag"
         if row.get("dev_sold"):
             return "dev sold early"
+        if float(row.get("dev_buy_pct") or 0) > 8.0:
+            return "dev buy too large"
         if row.get("copycat"):
             return "copycat launch"
         samples = int(row.get("trade_samples") or 0)
@@ -860,11 +895,15 @@ class AutoTrader:
         peak = float(p.get("peak_pnl_pct") or 0)
         age = time.time() - float(p["opened_at"])
         cfg = self.config
+        info_flags = p.get("exit_flags") or {}
+        if info_flags.get("dev_sold") or info_flags.get("sell_cascade"):
+            return {"pct": 100.0, "reason": "Emergency Exit"}
         if pnl <= -float(cfg["stop_loss_pct"]):
             return {"pct": 100.0, "reason": "Hard Stop Loss"}
         if age <= 90 and pnl <= -8.0:
             return {"pct": 100.0, "reason": "Fast Cut"}
-        if age >= 180 and float(p.get("peak_pnl_pct") or 0) < 3.0 and pnl <= 0:
+        stall_after = 90.0 if self.aggression == "aggressive" else 180.0
+        if age >= stall_after and float(p.get("peak_pnl_pct") or 0) < 3.0 and pnl <= 0:
             return {"pct": 100.0, "reason": "Stalled Entry"}
         if (not p.get("partial_tp_done")) and pnl >= float(cfg["partial_tp_pct"]):
             return {"pct": float(cfg["partial_tp_sell_pct"]), "reason": "Partial Take Profit"}
@@ -874,7 +913,7 @@ class AutoTrader:
             return {"pct": 100.0, "reason": "Full Take Profit"}
         trail = float(cfg.get("trailing_stop_pct") or cfg["trail_drop_pct"])
         if p.get("partial_tp_done"):
-            trail = min(trail, 12.0)
+            trail = min(trail, 10.0 if peak >= 80 else 12.0)
         if pnl > 0 and peak > 0:
             peak_price = float(p.get("peak_price") or 0)
             live = float(p.get("live_price") or 0)
@@ -918,6 +957,7 @@ class AutoTrader:
             self.consecutive_losses += 1
             self.recent_outcomes.append(0)
         self.best_trade_pct = max(self.best_trade_pct, pnl_pct)
+        self.learn_outcome(p, pnl)
         if frac >= 0.999:
             self.positions.pop(mint, None)
         else:
@@ -948,6 +988,36 @@ class AutoTrader:
             "solscan": f"https://solscan.io/tx/{signature}" if signature else "",
         })
         self.history = self.history[-100:]
+
+    def score_bucket(self, row_or_pos: Dict[str, Any]) -> str:
+        score = float(row_or_pos.get("score") or row_or_pos.get("entry_score") or 0)
+        if score >= 90:
+            return "90+"
+        if score >= 80:
+            return "80-89"
+        return "70-79"
+
+    def learned_adjust(self, row: Dict[str, Any]) -> float:
+        bucket = self.learn_buckets.get(self.score_bucket(row)) or {}
+        wins = float(bucket.get("wins") or 0)
+        losses = float(bucket.get("losses") or 0)
+        n = wins + losses
+        if n < 4:
+            return 0.0
+        rate = wins / n
+        if rate < 0.4:
+            return -6.0
+        if rate > 0.6:
+            return 3.0
+        return 0.0
+
+    def learn_outcome(self, pos: Dict[str, Any], pnl: float) -> None:
+        key = self.score_bucket(pos)
+        bucket = self.learn_buckets.setdefault(key, {"wins": 0, "losses": 0})
+        if pnl >= 0:
+            bucket["wins"] = float(bucket.get("wins") or 0) + 1
+        else:
+            bucket["losses"] = float(bucket.get("losses") or 0) + 1
 
     def block_creator(self, creator: str) -> None:
         if creator:

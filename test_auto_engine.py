@@ -319,6 +319,42 @@ class AutoEngineTest(unittest.TestCase):
         self.assertEqual(restored.scanned, 12)
         self.assertEqual(restored.rugs_blocked, 4)
 
+    def test_emergency_exit_on_dev_dump(self) -> None:
+        bot = AutoTrader()
+        mint = "MintDump1111111111111111111111111111"
+        bot.open_position(mint, "DMP", 0.02, 1.0, 1)
+        bot.positions[mint]["exit_flags"] = {"dev_sold": True}
+        self.assertEqual(bot.exit_signal(mint)["reason"], "Emergency Exit")
+
+    def test_learning_bucket_persists_and_penalizes(self) -> None:
+        bot = AutoTrader()
+        bot.learn_buckets = {"70-79": {"wins": 1, "losses": 5}}
+        self.assertLess(bot.learned_adjust({"score": 76}), 0)
+        auto_store.save_state(bot.persist_payload())
+        restored = AutoTrader()
+        restored.restore(auto_store.load_state())
+        self.assertEqual(restored.learn_buckets["70-79"]["losses"], 5)
+
+    def test_aggressive_profile_allows_more_positions(self) -> None:
+        balanced = autopilot_sizing(0.5, aggressive=False)
+        aggressive = autopilot_sizing(0.5, aggressive=True)
+        self.assertGreaterEqual(aggressive["max_open_positions"], 4)
+        self.assertLessEqual(balanced["max_open_positions"], 3)
+        bot = AutoTrader()
+        self.assertEqual(bot.aggression, "aggressive")
+        bot.refresh_autopilot(0.5, 0.1)
+        self.assertEqual(bot.config["confirm_sec"], 3.0)
+        self.assertGreaterEqual(int(bot.config["max_open_positions"]), 4)
+
+    def test_filter_recounts_when_passed_token_dumps(self) -> None:
+        from filters import SevenCheckEngine
+        eng = SevenCheckEngine()
+        eng.count_final("m1", {"verdict": "PASSED", "reason": "", "reasons": []})
+        eng.count_final("m1", {"verdict": "REJECTED", "reason": "dump", "reasons": ["dump"]})
+        self.assertEqual(eng.passed, 0)
+        self.assertEqual(eng.rejected, 1)
+        self.assertEqual(eng.rugs_blocked, 1)
+
     def test_stop_clears_desired_running(self) -> None:
         bot = AutoTrader()
         bot.desired_running = True

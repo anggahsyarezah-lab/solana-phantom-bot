@@ -182,6 +182,10 @@
   .badge.bad{border-color:rgba(255,59,92,.5);color:var(--red)}
   .autobtn{border:1px solid #333;border-radius:999px;padding:6px 10px;font-size:11px;font-weight:800}
   .autobtn.on{background:var(--green);color:#000;border-color:var(--green)}
+  .autobtn.liveon{border-color:var(--green);color:var(--green);box-shadow:0 0 10px rgba(0,255,136,.35)}
+  .autobtn.liveon:before{content:"";display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--green);margin-right:6px;box-shadow:0 0 8px var(--green)}
+  .autobtn.reconnect{border-color:var(--amber);color:var(--amber)}
+  .autobtn.paused{border-color:var(--red);color:var(--red)}
   .auto{display:none;margin-top:14px}
   .auto.show{display:block}
   .autogrid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
@@ -241,6 +245,15 @@
     </div>
   </section>
 
+  <section class="autogrid" id="liveTelemetry">
+    <div class="box"><span>FEED</span><b class="mono" id="telFeed">—</b></div>
+    <div class="box"><span>NET PNL</span><b class="mono" id="telPnl">0</b></div>
+    <div class="box"><span>WIN RATE</span><b class="mono" id="telWin">0%</b></div>
+    <div class="box"><span>PROFIT FACTOR</span><b class="mono" id="telPf">0</b></div>
+    <div class="box"><span>RUGS BLOCKED</span><b class="mono" id="telRugs">0</b></div>
+    <div class="box"><span>LIVE READINESS</span><b class="mono" id="telReady">BELUM SIAP</b></div>
+  </section>
+
   <!-- Active token chart -->
   <section class="chart">
     <div class="chead">
@@ -285,6 +298,8 @@
       <button id="modeLive">LIVE (REAL SOL)</button>
       <span class="pill sim" id="autoModeBadge">SIM (PAPER)</span>
       <span class="pill sim" id="autoRegime">NORMAL</span>
+      <button class="g" id="aggOn">AGGRESSIVE</button>
+      <button id="aggOff">BALANCED</button>
     </div>
     <div class="meta" id="autoMeta">uptime — • heartbeat —</div>
     <div class="genbox" id="autoPilotCard"><div class="label">LIVE AUTO-PILOT PARAMETERS</div><div id="autoPilotSummary">Bot otomatis mengatur: ukuran dari saldo burner · Max posisi mengikuti saldo · Regime: NORMAL · TP +40%/+120% · Trailing 15% · SL -20%</div></div>
@@ -511,13 +526,21 @@ async function poll(){ if (!state.wsOk){ try{ const r = await api("/api/state");
 setInterval(poll, 2000);
 
 // ---------------------------------------------------------------- render
+function paintAutoBtn(running, reconnecting){
+  const b = $("autoTabBtn"); if (!b) return;
+  b.classList.toggle("liveon", !!running && !reconnecting);
+  b.classList.toggle("reconnect", !!reconnecting);
+  b.classList.toggle("paused", !running && !reconnecting);
+  b.textContent = reconnecting ? "AUTO BOT • RECONNECT" : (running ? "AUTO BOT • ON" : "AUTO BOT • OFF");
+}
 function applyState(d){
   state.data = d;
   try{ localStorage.setItem("apx_public_state", JSON.stringify({feed_source:d.feed_source, session:d.session, paper:d.paper, stats:d.stats, auto:d.auto, saved_at:Date.now()})); }catch(e){}
   const live = d.feed_source === "LIVE PUMP.FUN STREAM";
+  const reconnecting = d.feed_source === "RECONNECTING";
   const pill = $("feedPill");
   pill.className = "pill " + (live ? "live" : "sim");
-  $("feedPillTxt").textContent = live ? "pump.fun Connected" : "SIM Feed";
+  $("feedPillTxt").textContent = live ? "LIVE" : (reconnecting ? "Reconnecting" : "SIM Feed");
   pill.title = d.feed_detail || "";
 
   const p = d.paper || {};
@@ -552,6 +575,14 @@ function applyState(d){
   $("stRejected").textContent = s.rejected||0;
   $("stRugs").textContent = s.rugs_blocked||0;
   $("stTrades").textContent = s.trades||0;
+  paintAutoBtn(!!((d.auto||{}).running), d.feed_source === "RECONNECTING");
+  const ready = ((d.auto||{}).readiness)||{};
+  if ($("telFeed")) $("telFeed").textContent = live ? "LIVE" : (reconnecting ? "Reconnecting" : (d.feed_source || "—"));
+  if ($("telPnl")) $("telPnl").textContent = Number(ready.net_pnl_sol || 0).toFixed(4) + " SOL";
+  if ($("telWin")) $("telWin").textContent = (ready.win_rate || 0) + "%";
+  if ($("telPf")) $("telPf").textContent = ready.profit_factor || 0;
+  if ($("telRugs")) $("telRugs").textContent = s.rugs_blocked || 0;
+  if ($("telReady")) $("telReady").textContent = ready.label || "BELUM SIAP";
 
   renderFeed(d.feed||[]);
   if (state.pinned){ refreshPinned(); } else { renderToken(d.active); }
@@ -1083,6 +1114,9 @@ async function loadAuto(){
   $("autoStatus").textContent = d.status || "PAUSED";
   $("autoStatus").style.color = d.running ? "#00ff88" : "";
   $("autoRegime").textContent = d.regime || "NORMAL";
+  const aggressive = (d.aggression || "aggressive") === "aggressive";
+  if ($("aggOn")) $("aggOn").className = aggressive ? "g" : "";
+  if ($("aggOff")) $("aggOff").className = aggressive ? "" : "g";
   const mode = d.execution_mode || "sim";
   $("autoModeBadge").textContent = mode === "live" ? "LIVE (REAL SOL)" : "SIM (PAPER)";
   $("autoModeBadge").className = mode === "live" ? "pill live" : "pill sim";
@@ -1138,6 +1172,8 @@ $("autoCopy").onclick = async () => {
 };
 $("autoStart").onclick = async () => { const r = await post("/api/auto/start"); toast(r.ok ? "Auto-Pilot started" : ((r.data&&r.data.error)||"start failed")); loadAuto(); };
 $("modeSim").onclick = async () => { const r = await post("/api/auto/mode", { mode: "sim" }); toast(r.ok ? "SIM mode" : ((r.data&&r.data.error)||"mode failed")); loadAuto(); };
+$("aggOn").onclick = async () => { const r = await post("/api/auto/config", { aggression: "aggressive" }); toast(r.ok ? "Mode agresif" : "Login dulu untuk ubah profil"); loadAuto(); };
+$("aggOff").onclick = async () => { const r = await post("/api/auto/config", { aggression: "balanced" }); toast(r.ok ? "Mode seimbang" : "Login dulu untuk ubah profil"); loadAuto(); };
 $("modeLive").onclick = async () => {
   if (!confirm("Switch to LIVE real SOL? SIM positions stay isolated. This can spend burner SOL.")) return;
   const r = await post("/api/auto/mode", { mode: "live", confirm: true });

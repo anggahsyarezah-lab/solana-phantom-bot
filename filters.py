@@ -47,7 +47,7 @@ CHECK_NAMES = [
 ]
 
 # Reasons that count as "rugs blocked" in the footer stats.
-RUG_REASONS = {"dev buy", "mayhem mode", "serial dev", "goplus risk", "low liquidity", "abnormal reserves"}
+RUG_REASONS = {"dev buy", "mayhem mode", "serial dev", "goplus risk", "low liquidity", "abnormal reserves", "dump", "sell cascade", "dev dump"}
 
 _SPAM_WORDS = (
     "airdrop", "giveaway", "presale", "100x", "1000x", "rugpull", "claim free", "free mint",
@@ -359,8 +359,15 @@ class SevenCheckEngine:
 
     def count_final(self, mint: str, verdict: Dict[str, Any]) -> Optional[str]:
         """Count a token once when it reaches a final verdict. Returns 'rug' marker info."""
-        if verdict["verdict"] == "WAITING" or mint in self._counted:
+        if verdict["verdict"] == "WAITING":
             return None
+        prev = self._counted.get(mint)
+        if prev == verdict["verdict"]:
+            return None
+        if prev == "PASSED":
+            self.passed = max(0, self.passed - 1)
+        elif prev == "REJECTED":
+            self.rejected = max(0, self.rejected - 1)
         self._counted[mint] = verdict["verdict"]
         if verdict["verdict"] == "PASSED":
             self.passed += 1

@@ -130,6 +130,7 @@ PORT = int(os.environ.get("PORT", "8083"))
 
 FEED_LIVE = "LIVE PUMP.FUN STREAM"
 FEED_SIM = "OFFLINE SIM FEED"
+FEED_RECONNECT = "RECONNECTING"
 
 _B58_RE = re.compile(r"^[1-9A-HJ-NP-Za-km-z]{32,44}$")
 
@@ -337,7 +338,9 @@ class Bot:
     def __init__(self) -> None:
         self.filters = SevenCheckEngine(FilterSettings())
         self.paper = PaperTrader(PaperSettings())
-        self.feed_source = FEED_SIM
+        self.feed_source = FEED_RECONNECT
+        self.feed_live = False
+        self.last_live_msg = 0.0
         self.feed_detail = "starting"
         self.trade_stream = "off"
         self.sol_usd = SOL_PRICE_FALLBACK
@@ -408,6 +411,8 @@ class Bot:
             "goplus_state": v["goplus_state"],
         })
         self.filters.count_final(mint, v)
+        for sess in self.wallets.values():
+            sess.filters.count_final(mint, self._wallet_verdict(sess, info))
         holders = info.get("holders") or {}
         age = time.time() - float(info.get("created") or time.time())
         sniper = sniper_heuristic(info["ti"].dev_buy_pct, float(info.get("bonding_pct") or 0), age, holders.get("top10_pct"))
@@ -437,6 +442,8 @@ class Bot:
             return
         row = info["row"]
         bought = False
+        if row.get("feed") != FEED_LIVE:
+            return
         books = [(None, self.paper, row)]
         for sess in self.wallets.values():
             if not sess.session_running:
@@ -538,6 +545,17 @@ class Bot:
             age = time.time() - float(info.get("created") or time.time())
             if creator and trader == creator and age <= 180:
                 row["dev_sold"] = True
+            recent = info.setdefault("sell_times", [])
+            recent.append(time.time())
+            info["sell_times"] = [t for t in recent if time.time() - t <= 20]
+            if len(info["sell_times"]) >= 6:
+                row["sell_cascade"] = True
+                if row.get("verdict") == "PASSED":
+                    row["verdict"] = "REJECTED"
+                    row["reason"] = "sell cascade"
+                    row["reasons"] = ["sell cascade"]
+                    row["tag"] = "BLOCKED"
+                    self.filters.count_final(mint, row)
 
     def handle_price(self, mint: str, price_sol: float, complete: bool = False,
                      bonding_pct: Optional[float] = None) -> None:
@@ -557,8 +575,13 @@ class Bot:
                 self.watch.pop(mint, None)
                 self._reevaluate(mint)
                 return
+        prev_peak = float(info.get("peak_mcap_usd") or 0)
         info["price_sol"] = price_sol
         info["mcap_sol"] = price_sol * PUMP_TOTAL_SUPPLY
+        mcap_usd = info["mcap_sol"] * self.sol_usd
+        info["peak_mcap_usd"] = max(prev_peak, mcap_usd)
+        if info["peak_mcap_usd"] > 0 and mcap_usd <= info["peak_mcap_usd"] * 0.70:
+            info["row"]["dumping"] = True
         if bonding_pct is None:
             try:
                 vt = math.sqrt(30.0 * 1_073_000_000.0 / price_sol)
@@ -571,6 +594,15 @@ class Bot:
         info["complete"] = complete or info.get("complete", False)
         self._push_hist(info, time.time())
         row = info["row"]
+        if row.get("dumping") and row.get("verdict") == "PASSED":
+            row["verdict"] = "REJECTED"
+            row["reason"] = "dump"
+            row["reasons"] = ["dump"]
+            row["tag"] = "BLOCKED"
+            row["score"] = min(int(row.get("score") or 0), 40)
+            self.filters.count_final(mint, row)
+            for sess in self.wallets.values():
+                sess.filters.count_final(mint, row)
         if row["verdict"] in ("WAITING", "PASSED") or mint in self.held_mints():
             self._reevaluate(mint)
         trade = self.paper.on_price(mint, price_sol, complete=complete)
@@ -660,10 +692,10 @@ class Bot:
         active = self.token_view(self.active_mint, pubkey) if self.active_mint else None
         stats = filters.stats() if sess else self.filters.stats()
         waiting = sum(1 for i in self.tokens.values() if i["row"]["verdict"] == "WAITING")
-        started = sess.session_started if sess else self.session_started
-        running = bool(sess and sess.session_running and sess.paper.running) if sess else bool(auto.running or self.paper.running)
-        if not sess and auto.started_at:
-            started = auto.started_at
+        started = self.session_started
+        if auto.started_at:
+            started = min(started, auto.started_at) if started else auto.started_at
+        running = bool(auto.running or self.paper.running or (sess and sess.session_running and sess.paper.running))
         events = list(sess.events)[:30] if sess else list(self.events)[:30]
         return {
             "server_time": now,
@@ -844,6 +876,52 @@ def parse_new_token(d: Dict[str, Any]) -> Optional[TokenInfo]:
         return None
 
 
+async def live_http_fallback_loop() -> None:
+    while True:
+        await asyncio.sleep(8.0)
+        if FORCE_SIM or bot.feed_live:
+            continue
+        try:
+            data = await asyncio.to_thread(
+                _http_json, "https://api.dexscreener.com/latest/dex/search?q=pumpfun", None, 8.0
+            )
+        except Exception:
+            continue
+        pairs = [p for p in (data or {}).get("pairs") or [] if p.get("chainId") == "solana" and p.get("dexId") == "pumpfun"]
+        if not pairs:
+            continue
+        added = 0
+        async with bot.lock:
+            for pair in pairs[:20]:
+                base = pair.get("baseToken") or {}
+                mint = str(base.get("address") or "")
+                if not mint or mint in bot.tokens:
+                    px = float(pair.get("priceNative") or 0)
+                    if mint in bot.tokens and px > 0:
+                        bot.handle_price(mint, px)
+                    continue
+                price = float(pair.get("priceNative") or 0)
+                mcap_usd = float(pair.get("marketCap") or pair.get("fdv") or 0)
+                mcap_sol = (mcap_usd / bot.sol_usd) if bot.sol_usd else 0.0
+                tok = TokenInfo(
+                    mint=mint,
+                    name=str(base.get("name") or ""),
+                    symbol=str(base.get("symbol") or ""),
+                    creator="",
+                    market_cap_sol=mcap_sol,
+                    ts=time.time(),
+                )
+                bot.handle_new_token(tok, FEED_LIVE)
+                if price > 0:
+                    bot.handle_price(mint, price)
+                added += 1
+        if added or pairs:
+            bot.feed_source = FEED_LIVE
+            bot.feed_detail = "HTTP fallback: DexScreener pump.fun pairs"
+            bot.feed_live = True
+            bot.last_live_msg = time.time()
+
+
 async def live_feed_loop() -> None:
     backoff = 20.0
     feed_failures = 0
@@ -858,6 +936,8 @@ async def live_feed_loop() -> None:
                 await ws.send(json.dumps({"method": "subscribeNewToken"}))
                 first = await asyncio.wait_for(ws.recv(), timeout=20)
                 bot.live_connected = True
+                bot.feed_live = True
+                bot.last_live_msg = time.time()
                 bot.feed_source = FEED_LIVE
                 bot.feed_detail = "PumpPortal websocket connected (real pump.fun launches)"
                 backoff = 20.0
@@ -877,10 +957,12 @@ async def live_feed_loop() -> None:
                             subscribed.update(keys)
                         last_sub = time.time()
                     try:
-                        raw = await asyncio.wait_for(ws.recv(), timeout=90)
+                        raw = await asyncio.wait_for(ws.recv(), timeout=20)
                     except asyncio.TimeoutError:
-                        # A quiet stretch is not a disconnect. Keep the socket and Auto-Pilot alive.
+                        if time.time() - bot.last_live_msg > 45:
+                            raise ConnectionError("PumpPortal silence watchdog")
                         continue
+                    bot.last_live_msg = time.time()
                     try:
                         d = json.loads(raw)
                     except Exception:
@@ -914,18 +996,14 @@ async def live_feed_loop() -> None:
         except asyncio.CancelledError:
             raise
         except Exception as e:
-            was_live = bot.feed_source == FEED_LIVE
             bot.live_connected = False
+            bot.feed_live = False
             log.warning("PumpPortal unavailable: %s: %s", type(e).__name__, e)
+            bot.feed_source = FEED_RECONNECT
             bot.feed_detail = f"PumpPortal reconnecting ({type(e).__name__})"
-            bot.event("feed", f"PumpPortal reconnecting ({type(e).__name__}); Auto-Pilot stays on the last live prices")
+            bot.event("feed", f"PumpPortal reconnecting ({type(e).__name__}); new SIM entries paused")
             feed_failures += 1
-            # Keep retrying the live stream. Do not park on the offline fake feed.
-            bot.feed_source = FEED_LIVE if was_live or feed_failures < 8 else FEED_SIM
-            await asyncio.sleep(min(2.0 * feed_failures, 20.0))
-            if feed_failures >= 8:
-                bot.event("feed", "PumpPortal masih terputus, mencoba sambung ulang")
-                feed_failures = 4
+            await asyncio.sleep(min(2.0 ** min(feed_failures, 4), 20.0))
 
 
 # ============================================================ RPC price polling
@@ -944,7 +1022,7 @@ def decode_curve(data_b64: str) -> Optional[Dict[str, Any]]:
 async def rpc_poll_loop() -> None:
     while True:
         await asyncio.sleep(3.0)
-        if bot.feed_source != FEED_LIVE:
+        if bot.feed_source not in (FEED_LIVE, FEED_RECONNECT):
             continue
         now = time.time()
         async with bot.lock:
@@ -1344,6 +1422,8 @@ async def auto_engine_loop() -> None:
                 price = float((info or {}).get("price_sol") or pos.get("live_price") or 0)
                 if price > 0:
                     auto.mark_price(mint, price)
+                row = (info or {}).get("row") or {}
+                pos["exit_flags"] = {"dev_sold": bool(row.get("dev_sold")), "sell_cascade": bool(row.get("sell_cascade"))}
                 signal = auto.exit_signal(mint)
                 if signal and (auto.execution_mode == "sim" or secrets_ready()):
                     try:
@@ -1360,6 +1440,8 @@ async def auto_engine_loop() -> None:
             if auto.execution_mode == "live" and auto.running and secrets_ready():
                 await maybe_skim_profit(sol)
             if not auto.running:
+                continue
+            if bot.feed_source != FEED_LIVE or not bot.feed_live:
                 continue
             if auto.execution_mode == "live" and not secrets_ready():
                 continue
@@ -1406,6 +1488,8 @@ async def auto_engine_loop() -> None:
             if auto.execution_mode == "sim":
                 auto.apply_sim_buy(amount, mint)
                 auto.open_position(mint, str(row.get("symbol") or "?"), amount, price, 0.0, str(row.get("creator") or ""))
+                auto.positions[mint]["entry_score"] = float(row.get("score") or 0)
+                auto.positions[mint]["score"] = float(row.get("score") or 0)
                 auto.record_trade("buy", mint, str(row.get("symbol") or "?"), "", amount, "sim entry")
                 auto.event("tx", f"SIM beli ${row.get('symbol')} {amount:.4f} SOL, fee dan slippage sudah dipotong")
             else:
@@ -1463,6 +1547,7 @@ async def lifespan(app: FastAPI):
         log.warning("auto restore failed: %s", type(e).__name__)
     bot.tasks = [
         asyncio.create_task(live_feed_loop()),
+        asyncio.create_task(live_http_fallback_loop()),
         asyncio.create_task(rpc_poll_loop()),
         asyncio.create_task(sol_price_loop()),
         asyncio.create_task(goplus_worker()),
@@ -1635,6 +1720,8 @@ async def api_health():
         "app": "ApexPump",
         "version": APP_VERSION,
         "feed_source": bot.feed_source,
+        "feed_live": bool(bot.feed_live),
+        "readiness": (auto.snapshot().get("readiness") or {}).get("label"),
         "auto_running": bool(auto.running),
         "desired_running": bool(auto.desired_running),
         "execution_mode": auto.execution_mode,
@@ -2383,6 +2470,8 @@ async def api_auto_config(request: Request):
         auto.autopilot = bool(body.get("autopilot"))
     if "auto_skim_profit" in body:
         auto.auto_skim_profit = bool(body.get("auto_skim_profit"))
+    if body.get("aggression") in ("aggressive", "balanced"):
+        auto.aggression = str(body.get("aggression"))
     auto.event("ctrl", "Auto-pilot settings updated" if auto.autopilot else "Manual auto config updated")
     persist_auto()
     return {"ok": True, "config": auto.config}
