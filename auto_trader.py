@@ -875,6 +875,10 @@ class AutoTrader:
         hist = [float(x) for x in (row.get("price_hist") or []) if float(x) > 0]
         if (len(prices) < 2 or prices[-1] <= prices[0]) and len(hist) >= 2 and hist[-1] > hist[0]:
             prices = hist[-8:]
+        if self.aggression == "aggressive" and len(prices) < 3:
+            return "confirming ticks"
+        if len(prices) >= 3 and not (prices[-1] > prices[-2] > prices[-3]):
+            return "fakeout"
         if len(prices) < 2 or prices[-1] <= prices[0]:
             return "no momentum"
         mom = (prices[-1] / prices[0] - 1.0) * 100.0
@@ -987,7 +991,7 @@ class AutoTrader:
             p["entry_sol"] = float(p["entry_sol"]) * (1.0 - frac)
             p["token_amount"] = float(p.get("token_amount") or 0) * (1.0 - frac)
         self.event("sell", f"Jual ${p['symbol']}: {reason} · hasil {pnl:+.4f} SOL")
-        if pnl < 0 and ("Stop" in reason or "Rug" in reason or "Hold" in reason):
+        if pnl < 0 and ("Stop" in reason or "Rug" in reason or "Hold" in reason or "Emergency" in reason or "dump" in reason.lower()):
             self.block_creator(str(p.get("creator") or ""))
         self.mark_equity()
         if self.consecutive_losses >= int(self.config["consecutive_loss_limit"]):
@@ -1007,6 +1011,20 @@ class AutoTrader:
             "solscan": f"https://solscan.io/tx/{signature}" if signature else "",
         })
         self.history = self.history[-100:]
+
+    def conviction_size(self, base: float, row: Dict[str, Any]) -> float:
+        score = float(row.get("score") or 0) + self.learned_adjust(row)
+        buyers = int(row.get("unique_buyers") or 0)
+        mult = 1.15 if score >= 90 and buyers >= 4 else (0.55 if score < 80 else 0.85)
+        if self.max_drawdown_pct >= 15 or self.consecutive_losses >= 2:
+            mult *= 0.6
+        return max(0.005, min(float(self.config.get("buy_amount_ceiling_sol") or 0.25), base * mult))
+
+    def setup_key(self, row: Dict[str, Any]) -> str:
+        bonding = float(row.get("bonding_pct") or 0)
+        zone = "early" if bonding < 20 else ("mid" if bonding < 40 else "late")
+        vel = "fast" if int(row.get("unique_buyers") or 0) >= 4 else "slow"
+        return self.score_bucket(row) + "|" + zone + "|" + vel
 
     def score_bucket(self, row_or_pos: Dict[str, Any]) -> str:
         score = float(row_or_pos.get("score") or row_or_pos.get("entry_score") or 0)
@@ -1031,7 +1049,7 @@ class AutoTrader:
         return 0.0
 
     def learn_outcome(self, pos: Dict[str, Any], pnl: float) -> None:
-        key = self.score_bucket(pos)
+        key = self.setup_key(pos)
         bucket = self.learn_buckets.setdefault(key, {"wins": 0, "losses": 0})
         if pnl >= 0:
             bucket["wins"] = float(bucket.get("wins") or 0) + 1

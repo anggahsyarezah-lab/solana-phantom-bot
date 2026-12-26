@@ -15,12 +15,18 @@
 <link rel="apple-touch-icon" href="/static/icon-192.png">
 <style>
   :root{
-    --bg:#000000; --green:#00ff88; --red:#ff3b5c; --muted:#7a7a7a; --dim:#4a4a4a;
-    --card:#0b0b0b; --line:#1a1a1a; --amber:#ffc247;
+    --bg:#05070b; --green:#00ff88; --red:#ff3b5c; --muted:#7f93a8; --dim:#4a4a4a;
+    --card:#0b1018; --line:#163044; --amber:#ffc247; --cyan:#3de7ff; --mag:#ff4fd8;
     --safe-b: env(safe-area-inset-bottom, 0px); --safe-t: env(safe-area-inset-top, 0px);
   }
   *{box-sizing:border-box; -webkit-tap-highlight-color:transparent}
-  html,body{margin:0;padding:0;background:var(--bg);color:#fff;
+  html,body{margin:0;padding:0;background:
+    radial-gradient(1200px 500px at 50% -10%, rgba(61,231,255,.08), transparent 55%),
+    linear-gradient(rgba(61,231,255,.035) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(61,231,255,.035) 1px, transparent 1px),
+    var(--bg);
+    background-size:auto, 28px 28px, 28px 28px, auto;
+    color:#e8fbff;
     font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Inter,Helvetica,Arial,sans-serif;
     -webkit-font-smoothing:antialiased}
   body{min-height:100vh}
@@ -29,7 +35,13 @@
   .mono{font-variant-numeric:tabular-nums;font-feature-settings:"tnum"}
 
   /* top bar */
-  .top{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 0 10px}
+  .top{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 0 10px;flex-wrap:wrap}
+  .topright{max-width:100%}
+  @media (max-width:520px){
+    .brand span{font-size:13px}
+    .topright{width:100%;justify-content:flex-start}
+    .autobtn,.pill{font-size:10px;padding:5px 8px}
+  }
   .brand{display:flex;align-items:center;gap:8px;font-weight:700;font-size:16px;letter-spacing:.2px;white-space:nowrap;flex:none}
   .brand img{width:26px;height:26px;border-radius:50%}
   .brand small{color:var(--muted);font-weight:500;font-size:11px;margin-left:2px}
@@ -202,6 +214,20 @@
   .genline b{display:block;word-break:break-all;font-size:12px;margin-top:3px}
   .genwarn{font-size:11px;color:var(--amber);line-height:1.45;margin-top:8px}
   @media (min-width:700px){ .big{font-size:60px} canvas#chart{height:230px} }
+  .hudgrid{display:grid;gap:10px;margin-top:10px}
+  .hud{background:rgba(8,14,22,.92);border:1px solid rgba(61,231,255,.28);border-radius:14px;padding:10px;box-shadow:0 0 18px rgba(61,231,255,.08)}
+  .hud h3{margin:0 0 8px;font-size:11px;letter-spacing:1.4px;color:var(--cyan)}
+  .meter{height:7px;background:#10202c;border-radius:99px;overflow:hidden;margin-top:4px}
+  .meter i{display:block;height:100%;background:linear-gradient(90deg,var(--cyan),var(--green))}
+  .radarwrap{display:flex;gap:10px;align-items:center}
+  .radar{width:118px;height:118px;flex:none}
+  .sonar .srow{display:grid;grid-template-columns:64px 1fr 52px;gap:6px;align-items:center;margin:6px 0;font-size:11px}
+  .aura{max-height:180px;overflow:auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px}
+  .aura div{padding:3px 0;border-bottom:1px solid rgba(61,231,255,.08);color:#c9f7ff}
+  @media (min-width:900px){
+    .app{max-width:1100px}
+    .hudgrid{grid-template-columns:1.1fr .9fr}
+  }
 </style>
 </head>
 <body>
@@ -209,7 +235,7 @@
 <div class="app">
   <!-- Top bar -->
   <div class="top">
-    <div class="brand"><img src="/static/icon-192.png" alt=""><span>ApexPump</span><small>Solana Bot</small></div>
+    <div class="brand"><img src="/static/icon-192.png" alt=""><span>APEXPUMP X-01</span><small>TRADING SYSTEM</small></div>
     <div class="topright">
       <span id="feedPill" class="pill sim"><span class="dot"></span><span id="feedPillTxt">connecting…</span></span>
       <button id="autoTabBtn" class="autobtn">AUTO BOT</button>
@@ -244,6 +270,42 @@
       </div>
     </div>
   </section>
+
+  <div class="hudgrid">
+    <section class="hud" id="walletHud">
+      <h3>WALLET</h3>
+      <div class="mono" id="hudEquity">—</div>
+      <div class="meter"><i id="barActive" style="width:0%"></i></div>
+      <div class="meta" id="hudActive">ACTIVE —</div>
+      <div class="meter"><i id="barReserve" style="width:0%"></i></div>
+      <div class="meta" id="hudReserve">RESERVE —</div>
+      <div class="meter"><i id="barRealized" style="width:0%"></i></div>
+      <div class="meta" id="hudRealized">REALIZED —</div>
+    </section>
+    <section class="hud">
+      <h3>FOCUS / RADAR</h3>
+      <div class="radarwrap">
+        <svg class="radar" viewBox="0 0 120 120" aria-hidden="true">
+          <circle cx="60" cy="60" r="52" fill="none" stroke="rgba(61,231,255,.25)"/>
+          <circle cx="60" cy="60" r="34" fill="none" stroke="rgba(0,255,136,.25)"/>
+          <circle id="radarPulse" cx="60" cy="60" r="18" fill="rgba(61,231,255,.12)" stroke="#3de7ff"/>
+          <text id="radarScore" x="60" y="64" text-anchor="middle" fill="#e8fbff" font-size="16">—</text>
+        </svg>
+        <div>
+          <div id="radarSym">$—</div>
+          <div class="meta" id="radarMeta">menunggu token</div>
+        </div>
+      </div>
+    </section>
+    <section class="hud sonar">
+      <h3>SONAR LADDER</h3>
+      <div id="sonarList"><div class="meta">Menunggu token live…</div></div>
+    </section>
+    <section class="hud">
+      <h3>AURA LOG</h3>
+      <div class="aura" id="auraLog"><div>Menunggu event engine…</div></div>
+    </section>
+  </div>
 
   <section class="autogrid" id="liveTelemetry">
     <div class="box"><span>FEED</span><b class="mono" id="telFeed">—</b></div>
@@ -585,10 +647,47 @@ function applyState(d){
   if ($("telReady")) $("telReady").textContent = ready.label || "BELUM SIAP";
 
   renderFeed(d.feed||[]);
+  renderHud(d);
   if (state.pinned){ refreshPinned(); } else { renderToken(d.active); }
   if (d.filters) $("bondMin").style.left = Math.max(0, Math.min(100, d.filters.min_bonding_pct||0)) + "%";
 }
 
+function renderHud(d){
+  const auto = d.auto || {};
+  const ready = auto.readiness || {};
+  const solUsd = Number(d.sol_usd || 0);
+  const reserve = Number(auto.sim_balance || 0);
+  const positions = auto.positions || [];
+  const activeSol = positions.reduce((s, p) => s + Number(p.entry_sol || 0), 0);
+  const equity = reserve + activeSol;
+  if ($("hudEquity")) $("hudEquity").textContent = equity.toFixed(4) + " SOL · " + (solUsd ? fmtUsd(equity * solUsd) : "");
+  const denom = Math.max(equity, 0.0001);
+  if ($("barActive")) $("barActive").style.width = Math.min(100, activeSol / denom * 100) + "%";
+  if ($("barReserve")) $("barReserve").style.width = Math.min(100, reserve / denom * 100) + "%";
+  const realized = Number(ready.net_pnl_sol || 0);
+  if ($("barRealized")) $("barRealized").style.width = Math.min(100, Math.abs(realized) / denom * 100) + "%";
+  if ($("hudActive")) $("hudActive").textContent = "ACTIVE " + activeSol.toFixed(4) + " SOL · " + positions.length + " posisi";
+  if ($("hudReserve")) $("hudReserve").textContent = "RESERVE " + reserve.toFixed(4) + " SOL";
+  if ($("hudRealized")) $("hudRealized").textContent = "REALIZED " + realized.toFixed(4) + " SOL setelah fee";
+  const focus = d.active || (d.feed || [])[0] || {};
+  if ($("radarScore")) $("radarScore").textContent = focus.score != null ? focus.score : "—";
+  if ($("radarSym")) $("radarSym").textContent = "$" + (focus.symbol || "—");
+  if ($("radarMeta")) $("radarMeta").textContent = "bonding " + Number(focus.bonding_pct || 0).toFixed(1) + "% · buyers " + (focus.unique_buyers || 0) + " · buys/sells " + (focus.buys || 0) + "/" + (focus.sells || 0);
+  if ($("radarPulse")) $("radarPulse").setAttribute("r", String(14 + Math.min(16, Number(focus.unique_buyers || 0))));
+  const ranked = (d.feed || []).slice().sort((a, b) => (b.score || 0) - (a.score || 0)).slice(0, 8);
+  if ($("sonarList")) $("sonarList").innerHTML = ranked.length ? ranked.map(r => {
+    const score = Number(r.score || 0);
+    const color = score >= 85 ? "var(--green)" : score >= 70 ? "var(--amber)" : "var(--mag)";
+    const buys = Number(r.buys || 0), sells = Number(r.sells || 0);
+    const pressure = Math.max(8, Math.min(100, buys / Math.max(buys + sells, 1) * 100));
+    return '<div class="srow"><b>$' + esc(r.symbol || "?") + '</b><div><div class="meter"><i style="width:' + pressure + '%;background:' + color + '"></i></div><span class="muted">' + fmtMcap(r.market_cap_usd) + " · " + esc(r.verdict || "") + '</span></div><span class="mono">' + score + "</span></div>";
+  }).join("") : '<div class="meta">Menunggu token live…</div>';
+  const events = d.events || [];
+  if ($("auraLog")) $("auraLog").innerHTML = events.length ? events.slice(0, 12).map(e => {
+    const ts = e.t ? new Date(e.t * 1000).toLocaleTimeString() : "";
+    return "<div>" + esc(ts) + " · " + esc(e.text || "") + "</div>";
+  }).join("") : "<div>Menunggu event engine…</div>";
+}
 function renderFeed(feed){
   const box = $("feedList");
   if (!feed.length){ box.innerHTML = '<div class="empty">Menunggu token pump.fun…</div>'; return; }

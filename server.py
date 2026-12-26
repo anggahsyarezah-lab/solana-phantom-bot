@@ -548,7 +548,7 @@ class Bot:
             recent = info.setdefault("sell_times", [])
             recent.append(time.time())
             info["sell_times"] = [t for t in recent if time.time() - t <= 20]
-            if len(info["sell_times"]) >= 6:
+            if len(info["sell_times"]) >= 4:
                 row["sell_cascade"] = True
                 if row.get("verdict") == "PASSED":
                     row["verdict"] = "REJECTED"
@@ -721,6 +721,10 @@ class Bot:
                 "sim_balance": round(auto.sim_balance, 6),
                 "sim_trades": int(auto.sim_trade_count()),
                 "open_positions": len(auto.positions),
+                "positions": [{
+                    "symbol": p.get("symbol"), "entry_sol": p.get("entry_sol"),
+                    "pnl_pct": p.get("pnl_pct"), "peak_pnl_pct": p.get("peak_pnl_pct"),
+                } for p in auto.positions.values()],
                 "diagnostics": {
                     "tokens_seen": auto.tokens_seen,
                     "skip_reasons": dict(sorted(auto.skip_counts.items(), key=lambda kv: -kv[1])[:8]),
@@ -1480,7 +1484,7 @@ async def auto_engine_loop() -> None:
             if not candidates:
                 continue
             mint, row, price = candidates[0]
-            amount = float(auto.config["buy_amount_sol"])
+            amount = auto.conviction_size(float(auto.config["buy_amount_sol"]), row)
             if amount > float(auto.config["buy_amount_ceiling_sol"]):
                 amount = float(auto.config["buy_amount_ceiling_sol"])
             if amount < 0.005:

@@ -226,6 +226,7 @@ class AutoEngineTest(unittest.TestCase):
         }
         bot.note_candidate(mint, row, 1.00, 40)
         bot.watch[mint]["first"] = time.time() - 10
+        bot.note_candidate(mint, row, 1.03, 41)
         bot.note_candidate(mint, row, 1.05, 42)
         self.assertIsNone(bot.entry_ready(mint, row, 1.05, 42))
         before = bot.sim_balance
@@ -305,6 +306,7 @@ class AutoEngineTest(unittest.TestCase):
         row = {"verdict": "PASSED", "score": 76, "bonding_pct": 20, "creator": "Dev", "price_hist": [1.0, 1.04]}
         bot.note_candidate(mint, row, 1.0, 40)
         bot.watch[mint]["first"] = time.time() - 10
+        bot.note_candidate(mint, row, 1.02, 40.5)
         bot.note_candidate(mint, row, 1.04, 41)
         self.assertIsNone(bot.entry_ready(mint, row, 1.04, 41))
 
@@ -368,6 +370,28 @@ class AutoEngineTest(unittest.TestCase):
         ready = readiness_score(bot._ledger_snapshot())
         self.assertEqual(ready["trades"], 3)
         self.assertEqual(ready["win_rate"], 66.7)
+
+    def test_conviction_size_scales_and_throttles(self) -> None:
+        bot = AutoTrader()
+        big = bot.conviction_size(0.02, {"score": 94, "unique_buyers": 6})
+        small = bot.conviction_size(0.02, {"score": 74, "unique_buyers": 2})
+        self.assertGreater(big, small)
+        bot.max_drawdown_pct = 18
+        throttled = bot.conviction_size(0.02, {"score": 94, "unique_buyers": 6})
+        self.assertLess(throttled, big)
+
+    def test_aggressive_entry_rejects_one_tick_fakeout(self) -> None:
+        bot = AutoTrader()
+        bot.aggression = "aggressive"
+        bot.config["min_analyst_score"] = 70
+        bot.config["confirm_sec"] = 0
+        mint = "MintFake111111111111111111111111111"
+        row = {"verdict": "PASSED", "score": 90, "bonding_pct": 22, "creator": "Dev", "price_hist": [1.0, 1.2, 1.1]}
+        bot.note_candidate(mint, row, 1.0, 40)
+        bot.watch[mint]["first"] = time.time() - 10
+        bot.note_candidate(mint, row, 1.2, 42)
+        bot.note_candidate(mint, row, 1.1, 41)
+        self.assertEqual(bot.entry_ready(mint, row, 1.1, 41), "fakeout")
 
     def test_stop_clears_desired_running(self) -> None:
         bot = AutoTrader()
