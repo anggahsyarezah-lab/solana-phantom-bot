@@ -759,7 +759,6 @@ class Bot:
                 "linked": bool(owner_wallet()),
                 "short": _short_wallet(owner_wallet()),
                 "label": "",
-                "wallet": owner_wallet() or "",
             },
             "filters": filters.s.to_dict(),
             "check_names": CHECK_NAMES,
@@ -1972,9 +1971,18 @@ def _check_rate(request: Request, bucket: str, ip_limit: int, sess_limit: int, w
 
 def _csrf_ok(request: Request) -> bool:
     site = (request.headers.get("sec-fetch-site") or "").lower()
-    if site in ("same-origin", "none", ""):
+    if site in ("same-origin", "none"):
         return True
-    return False
+    if site:
+        return False
+    origin = (request.headers.get("origin") or "").strip()
+    return bool(origin) and origin.lower() != "null"
+
+
+def _csrf_block(request: Request) -> Optional[JSONResponse]:
+    if _csrf_ok(request):
+        return None
+    return JSONResponse({"ok": False, "error": "cross-site request blocked"}, status_code=403)
 
 
 async def _json_body(request: Request) -> Dict[str, Any]:
@@ -2217,6 +2225,9 @@ async def api_auth_verify(request: Request):
 
 @app.post("/api/auth/logout")
 async def api_auth_logout(request: Request):
+    blocked = _csrf_block(request)
+    if blocked:
+        return blocked
     token = _request_session_token(request)
     try:
         import auth_store
@@ -2230,6 +2241,9 @@ async def api_auth_logout(request: Request):
 
 @app.post("/api/start")
 async def api_start(request: Request):
+    blocked = _csrf_block(request)
+    if blocked:
+        return blocked
     wallet = _require_wallet(request)
     if not wallet:
         limited = _check_rate(request, "ctrl", 12, 8)
@@ -2254,6 +2268,9 @@ async def api_start(request: Request):
 
 @app.post("/api/pause")
 async def api_pause(request: Request):
+    blocked = _csrf_block(request)
+    if blocked:
+        return blocked
     wallet = _require_wallet(request)
     if not wallet:
         limited = _check_rate(request, "ctrl", 12, 8)
@@ -2276,6 +2293,9 @@ async def api_pause(request: Request):
 
 @app.post("/api/reset")
 async def api_reset(request: Request):
+    blocked = _csrf_block(request)
+    if blocked:
+        return blocked
     wallet = _require_wallet(request)
     if not wallet:
         return _unauthorized()
@@ -2309,6 +2329,9 @@ async def api_summary(request: Request):
 
 @app.post("/api/stop")
 async def api_stop(request: Request):
+    blocked = _csrf_block(request)
+    if blocked:
+        return blocked
     wallet = _require_wallet(request)
     if not wallet:
         return _unauthorized()
@@ -2328,6 +2351,9 @@ async def api_stop(request: Request):
 
 @app.post("/api/close_all")
 async def api_close_all(request: Request):
+    blocked = _csrf_block(request)
+    if blocked:
+        return blocked
     wallet = _require_wallet(request)
     if not wallet:
         return _unauthorized()
@@ -2354,6 +2380,9 @@ async def api_token(mint: str, request: Request):
 
 @app.post("/api/active/{mint}")
 async def api_active(mint: str, request: Request):
+    blocked = _csrf_block(request)
+    if blocked:
+        return blocked
     wallet = _require_wallet(request)
     if not wallet:
         return _unauthorized()
@@ -2369,6 +2398,9 @@ async def api_active(mint: str, request: Request):
 
 @app.post("/api/settings")
 async def api_settings(request: Request):
+    blocked = _csrf_block(request)
+    if blocked:
+        return blocked
     wallet = _require_wallet(request)
     if not wallet:
         return _unauthorized()
@@ -2601,6 +2633,9 @@ async def api_build_swap(request: Request):
 
 @app.post("/api/phantom/log")
 async def api_phantom_log(request: Request):
+    blocked = _csrf_block(request)
+    if blocked:
+        return blocked
     wallet = _require_wallet(request)
     if not wallet:
         return _unauthorized()
@@ -2782,6 +2817,9 @@ async def api_live_settings_get(request: Request):
 
 @app.post("/api/live/settings")
 async def api_live_settings_set(request: Request):
+    blocked = _csrf_block(request)
+    if blocked:
+        return blocked
     wallet, err = _live_guard(request, "ctrl", 20, 10)
     if err:
         return err
@@ -2805,6 +2843,9 @@ async def api_live_tpsl(request: Request):
 
 @app.post("/api/live/fill")
 async def api_live_fill(request: Request):
+    blocked = _csrf_block(request)
+    if blocked:
+        return blocked
     wallet, err = _live_guard(request, "log", 20, 15)
     if err:
         return err

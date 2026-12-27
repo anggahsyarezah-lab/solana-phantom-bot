@@ -611,6 +611,9 @@ class AutoEngineTest(unittest.TestCase):
         self.assertIn("feed_ok", data["preflight"])
         self.assertIn("loop_ticks", data)
         self.assertIn("last_loop_error", data)
+        state = server.bot.state(None)
+        self.assertNotIn("wallet", state.get("owner") or {})
+        self.assertIn("short", state.get("owner") or {})
         for fn in (server.api_auto_panic, server.api_auto_mode, server.api_auto_withdraw, server.api_auto_config):
             src = inspect.getsource(fn)
             self.assertIn("_require_owner", src)

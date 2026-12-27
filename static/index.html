@@ -1134,7 +1134,7 @@ $("walletBtn").onclick = () => {
 if ($("linkPhantom")) $("linkPhantom").onclick = () => connectPhantom();
 if ($("copyAcct")) $("copyAcct").onclick = async () => {
   const saved = savedIdentity() || {};
-  const pk = state.phantom.pubkey || saved.pubkey || ((state.data || {}).owner || {}).wallet || "";
+  const pk = state.phantom.pubkey || saved.pubkey || "";
   if (!pk){ toast("Belum ada akun Phantom"); return; }
   try{ await navigator.clipboard.writeText(pk); toast("Alamat Phantom disalin"); }catch(e){ toast(pk); }
 };

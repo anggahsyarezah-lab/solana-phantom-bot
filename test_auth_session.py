@@ -70,6 +70,20 @@ class AuthSessionTest(unittest.TestCase):
         ensure = html.split("async function ensureSignedIn()", 1)[1].split("async function signInWithPhantom()", 1)[0]
         self.assertNotIn("signMessage", ensure)
 
+    def test_csrf_allows_same_origin_and_rejects_cross_site(self) -> None:
+        import server
+
+        class Req:
+            def __init__(self, headers):
+                self.headers = headers
+
+        self.assertTrue(server._csrf_ok(Req({"sec-fetch-site": "same-origin"})))
+        self.assertTrue(server._csrf_ok(Req({"sec-fetch-site": "none"})))
+        self.assertFalse(server._csrf_ok(Req({"sec-fetch-site": "cross-site"})))
+        self.assertFalse(server._csrf_ok(Req({})))
+        self.assertFalse(server._csrf_ok(Req({"origin": "null"})))
+        self.assertTrue(server._csrf_ok(Req({"origin": "https://apex-pump.apps.grok.bot"})))
+
 
 if __name__ == "__main__":
     unittest.main()
