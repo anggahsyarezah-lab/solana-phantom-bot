@@ -558,12 +558,21 @@ class Bot:
             row["buyer_growth"] = len(buyers) - before if trader else 0
             if len(buyers) > before:
                 row["buyer_growth"] = 1
+            age = time.time() - float(info.get("created") or time.time())
+            if trader and age <= 2.0:
+                early = info.setdefault("early_buyers", [])
+                if trader not in early:
+                    early.append(trader)
+                if len(early) >= 4:
+                    row["bundle_risk"] = True
         elif side == "sell":
             row["sells"] = int(row.get("sells") or 0) + 1
             creator = str(row.get("creator") or "")
             age = time.time() - float(info.get("created") or time.time())
             if creator and trader == creator and age <= 180:
                 row["dev_sold"] = True
+            if trader and trader in (info.get("early_buyers") or []):
+                row["cluster_dump"] = True
             recent = info.setdefault("sell_times", [])
             recent.append(time.time())
             info["sell_times"] = [t for t in recent if time.time() - t <= 20]
@@ -887,14 +896,13 @@ def token_safety_block(mint: str, row: Optional[Dict[str, Any]] = None) -> Optio
     if gp.get("status") == "ok" and any("non-transferable" in f or "transfer hook" in f for f in flags):
         return "token safety gate: transfer_hook"
     holders = info.get("holders") or {}
-    if holders.get("status") == "error" and auto.execution_mode == "live":
-        err = str(holders.get("error") or "rpc_error")
-        return "token safety gate: " + ("rpc_429" if "429" in err else "rpc_error")
     top10 = row.get("top10_holder_pct")
     if top10 is not None and float(top10) >= 40.0 and holders.get("status") == "ok":
         return "token safety gate: holder_concentration"
-    if auto.execution_mode == "live" and row.get("sniper_risk"):
+    if row.get("sniper_risk") or row.get("bundle_risk"):
         return "token safety gate: sniper"
+    if holders.get("status") != "ok" and int(row.get("unique_buyers") or 0) < 8:
+        return "token safety gate: holder_unknown"
     return None
 
 
@@ -1489,6 +1497,22 @@ async def _simulate_and_send(signed: bytes) -> str:
     err = ((sim or {}).get("value") or {}).get("err")
     if err is not None:
         raise RuntimeError(f"simulation failed: {err}")
+    jito = (os.environ.get("JITO_BLOCK_ENGINE_URL") or "").strip()
+    if jito:
+        try:
+            sent = await asyncio.to_thread(
+                _http_json, jito.rstrip("/") + "/api/v1/transactions",
+                {"jsonrpc": "2.0", "id": 1, "method": "sendTransaction", "params": [b64, {"encoding": "base64"}]},
+                8.0,
+            )
+            if isinstance(sent, dict) and sent.get("result"):
+                auto.jito_status = "jito"
+                return str(sent["result"])
+            auto.jito_status = "jito fallback rpc"
+        except Exception:
+            auto.jito_status = "jito fallback rpc"
+    else:
+        auto.jito_status = "fallback rpc"
     sig = await _rpc("sendTransaction", [b64, {"encoding": "base64", "skipPreflight": False, "preflightCommitment": "confirmed"}])
     return str(sig)
 
@@ -1665,6 +1689,77 @@ async def reconcile_auto_positions() -> None:
         auto.event("sync", f"Removed {stats['removed']} closed or dust position(s)")
 
 
+async def fill_pending_sim() -> None:
+    pending = getattr(auto, "pending_sim", None)
+    if not pending or auto.execution_mode != "sim":
+        return
+    if time.time() - float(pending.get("decided_at") or 0) < 1.0:
+        return
+    mint = str(pending.get("mint") or "")
+    info = bot.tokens.get(mint) or {}
+    price = float(info.get("price_sol") or 0)
+    if price <= 0:
+        auto.pending_sim = None
+        return
+    amount = float(pending.get("amount") or 0)
+    v_sol = float((info.get("row") or {}).get("v_sol") or info.get("mcap_sol") or 0)
+    v_tokens = float(getattr(info.get("ti"), "v_tokens", 0) or 0)
+    auto.apply_sim_buy(amount, mint, v_sol, v_tokens)
+    auto.record_fill(1000.0, float(auto.config.get("slippage_pct") or 4.0), curve_impact_safe(amount, v_sol, v_tokens))
+    auto.open_position(mint, str(pending.get("symbol") or "?"), amount, price, 0.0, str(pending.get("creator") or ""))
+    auto.positions[mint]["entry_score"] = float(pending.get("score") or 0)
+    auto.positions[mint]["score"] = float(pending.get("score") or 0)
+    auto.record_trade("buy", mint, str(pending.get("symbol") or "?"), "", amount, "sim entry")
+    auto.event("tx", f"SIM beli ${pending.get('symbol')} {amount:.4f} SOL setelah latensi 1 detik")
+    auto.pending_sim = None
+
+
+def curve_impact_safe(amount: float, v_sol: float, v_tokens: float) -> float:
+    from auto_trader import curve_impact_pct
+    return curve_impact_pct(amount, v_sol, v_tokens)
+
+
+async def manage_open_positions() -> None:
+    await fill_pending_sim()
+    for mint, pos in list(auto.positions.items()):
+        info = bot.tokens.get(mint)
+        price = float((info or {}).get("price_sol") or pos.get("live_price") or 0)
+        if price > 0:
+            auto.mark_price(mint, price)
+        row = (info or {}).get("row") or {}
+        buys = float(row.get("buys") or 0)
+        sells = float(row.get("sells") or 0)
+        pos["exit_flags"] = {
+            "dev_sold": bool(row.get("dev_sold")),
+            "cluster_dump": bool(row.get("cluster_dump")),
+            "sell_cascade": bool(row.get("sell_cascade")),
+            "sell_spike": sells >= 4 and sells > buys,
+            "healthy_runner": int(row.get("unique_buyers") or 0) >= 8 and buys >= sells * 1.8,
+        }
+        if info:
+            pos["exit_impact_pct"] = curve_impact_safe(
+                float(pos.get("entry_sol") or 0),
+                float(row.get("v_sol") or info.get("mcap_sol") or 0),
+                float(getattr(info.get("ti"), "v_tokens", 0) or 0),
+            )
+        signal = auto.exit_signal(mint)
+        if signal and (auto.execution_mode == "sim" or secrets_ready()):
+            try:
+                await _auto_sell(mint, float(signal["pct"]), str(signal["reason"]))
+            except Exception as e:
+                auto.last_error = type(e).__name__
+                auto.event("error", f"exit failed for ${pos.get('symbol')}: {type(e).__name__}")
+
+
+async def position_monitor_loop() -> None:
+    while True:
+        await asyncio.sleep(1.0)
+        try:
+            await manage_open_positions()
+        except Exception as e:
+            auto.last_loop_error = type(e).__name__
+
+
 async def auto_engine_loop() -> None:
     while True:
         await asyncio.sleep(2.0)
@@ -1677,28 +1772,7 @@ async def auto_engine_loop() -> None:
             if time.time() - float(getattr(auto, "last_persist_at", 0) or 0) >= 8.0:
                 await asyncio.to_thread(persist_auto)
                 auto.last_persist_at = time.time()
-            # Always manage exits, even when buys are paused.
-            for mint, pos in list(auto.positions.items()):
-                info = bot.tokens.get(mint)
-                price = float((info or {}).get("price_sol") or pos.get("live_price") or 0)
-                if price > 0:
-                    auto.mark_price(mint, price)
-                row = (info or {}).get("row") or {}
-                buys = float(row.get("buys") or 0)
-                sells = float(row.get("sells") or 0)
-                pos["exit_flags"] = {
-                    "dev_sold": bool(row.get("dev_sold")),
-                    "sell_cascade": bool(row.get("sell_cascade")),
-                    "sell_spike": sells >= 4 and sells > buys,
-                    "healthy_runner": int(row.get("unique_buyers") or 0) >= 4 and buys >= sells * 1.3,
-                }
-                signal = auto.exit_signal(mint)
-                if signal and (auto.execution_mode == "sim" or secrets_ready()):
-                    try:
-                        await _auto_sell(mint, float(signal["pct"]), str(signal["reason"]))
-                    except Exception as e:
-                        auto.last_error = type(e).__name__
-                        auto.event("error", f"exit failed for ${pos.get('symbol')}: {type(e).__name__}")
+            await manage_open_positions()
             if auto.execution_mode == "sim":
                 sol = auto.sim_balance
             else:
@@ -1741,6 +1815,11 @@ async def auto_engine_loop() -> None:
                     row["goplus"] = info.get("goplus") or {}
                     row["copycat"] = bool(row.get("duplicate") or row.get("copycat"))
                     row["price_hist"] = [p[1] for p in (info.get("hist") or [])[-8:]]
+                    row["age_sec"] = time.time() - float(info.get("created") or time.time())
+                    row["bundle_risk"] = bool(row.get("bundle_risk"))
+                    row["cluster_dump"] = bool(row.get("cluster_dump"))
+                    row["holders_status"] = (info.get("holders") or {}).get("status") or "unknown"
+                    row["v_tokens"] = float(getattr(info.get("ti"), "v_tokens", 0) or row.get("v_tokens") or 0)
                     auto.tokens_seen += 1
                     price = float(info.get("price_sol") or 0)
                     mcap = float(info.get("mcap_sol") or row.get("market_cap_sol") or 0)
@@ -1755,17 +1834,13 @@ async def auto_engine_loop() -> None:
                             candidates.append((mint, row, price))
                         else:
                             auto.note_skip(mint, str(row.get("symbol") or "?"), reason)
-            if not candidates:
+            if not candidates or auto.pending_sim:
                 continue
             mint, row, price = candidates[0]
-            amount = auto.conviction_size(float(auto.config["buy_amount_sol"]), row)
+            amount = float(auto.config["buy_amount_sol"])
             if amount > float(auto.config["buy_amount_ceiling_sol"]):
                 amount = float(auto.config["buy_amount_ceiling_sol"])
             liquidity = float(row.get("v_sol") or mcap or 0)
-            if auto.execution_mode == "sim":
-                sol_idr = max(1.0, float(bot.sol_usd or 0) * float(bot.usd_idr or 0))
-                amount = min(max(amount, 4_000_000.0 / sol_idr), 8_000_000.0 / sol_idr)
-                amount = min(amount, max(0.0, float(auto.sim_balance) - float(auto.config.get("min_sol_reserve") or 0.015)))
             if liquidity > 0:
                 amount = min(amount, max(0.01, liquidity / 12.0))
             if amount < 0.005:
@@ -1776,13 +1851,12 @@ async def auto_engine_loop() -> None:
                 auto.note_skip(mint, str(row.get("symbol") or "?"), safety)
                 continue
             if auto.execution_mode == "sim":
-                auto.apply_sim_buy(amount, mint)
-                auto.record_fill(0.0, float(auto.config.get("slippage_pct") or 4.0), float(auto.config.get("slippage_pct") or 4.0) * 0.5)
-                auto.open_position(mint, str(row.get("symbol") or "?"), amount, price, 0.0, str(row.get("creator") or ""))
-                auto.positions[mint]["entry_score"] = float(row.get("score") or 0)
-                auto.positions[mint]["score"] = float(row.get("score") or 0)
-                auto.record_trade("buy", mint, str(row.get("symbol") or "?"), "", amount, "sim entry")
-                auto.event("tx", f"SIM beli ${row.get('symbol')} {amount:.4f} SOL, fee dan slippage sudah dipotong")
+                auto.pending_sim = {
+                    "mint": mint, "symbol": str(row.get("symbol") or "?"), "amount": amount,
+                    "creator": str(row.get("creator") or ""), "score": float(row.get("score") or 0),
+                    "decided_at": time.time(),
+                }
+                auto.event("tx", f"SIM antre ${row.get('symbol')} , isi setelah latensi 1 detik")
             else:
                 amount = min(amount, float(auto.config.get("buy_amount_ceiling_sol") or 0.08), 0.08)
                 if sol - amount < 0.015:
@@ -1893,6 +1967,7 @@ async def lifespan(app: FastAPI):
         asyncio.create_task(goplus_worker()),
         asyncio.create_task(holder_worker()),
         asyncio.create_task(auto_engine_loop()),
+        asyncio.create_task(position_monitor_loop()),
         asyncio.create_task(maintenance_loop()),
         asyncio.create_task(broadcast_loop()),
     ]
@@ -2053,7 +2128,7 @@ async def _json_body(request: Request) -> Dict[str, Any]:
 
 
 def preflight_status() -> Dict[str, Any]:
-    ready = readiness_score(auto.ledgers["sim"])
+    ready = readiness_score(auto._ledger_snapshot() if auto.execution_mode == "sim" else auto.ledgers["sim"])
     feed_ok = bool(bot.feed_live and bot.feed_source == FEED_LIVE)
     rpc_ok = bool(RPC_OK or (LAST_RPC_OK and time.time() - LAST_RPC_OK < 180))
     gas_ok = True
@@ -2061,12 +2136,8 @@ def preflight_status() -> Dict[str, Any]:
         gas_ok = bool(secrets_ready() and float(auto.last_balance or 0) >= 0.015)
     elif secrets_ready():
         gas_ok = float(auto.last_balance or 0) >= 0.015 or auto.execution_mode == "sim"
-    track_ok = bool(
-        int(ready.get("trades") or 0) >= 20
-        and float(ready.get("net_pnl_sol") or 0) > 0
-        and float(ready.get("profit_factor") or 0) >= 1.2
-        and float(ready.get("max_drawdown_pct") or 0) <= 20
-    )
+    equity_idr = sol_to_idr(_sim_equity_sol(), bot.sol_usd, bot.usd_idr)
+    track_ok = bool(ready.get("ready_live")) and equity_idr > SIM_START_IDR
     firewall_ok = True
     execution_ok = float(getattr(auto, "avg_actual_slippage_pct", 0) or 0) <= 8.0
     checks = {
@@ -2088,6 +2159,7 @@ def preflight_status() -> Dict[str, Any]:
             {"name": "SIM Track Record Gate", "ok": track_ok},
             {"name": "Risk Firewall Active", "ok": firewall_ok},
             {"name": "Fill Slippage OK", "ok": execution_ok},
+            {"name": "Jito MEV path", "ok": True, "detail": getattr(auto, "jito_status", "fallback rpc")},
         ],
     }
 

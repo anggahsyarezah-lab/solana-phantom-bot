@@ -69,7 +69,7 @@ class AutoEngineTest(unittest.TestCase):
         sig = bot.exit_signal(mint)
         self.assertIsNotNone(sig)
         self.assertEqual(sig["reason"], "Partial Take Profit")
-        self.assertEqual(sig["pct"], 50.0)
+        self.assertGreaterEqual(sig["pct"], 55.0)
 
     def test_exit_hard_sl(self) -> None:
         bot = AutoTrader()
@@ -85,6 +85,9 @@ class AutoEngineTest(unittest.TestCase):
         bot.open_position(mint, "TR", 0.02, 1.0, 1)
         bot.mark_price(mint, 1.30)
         bot.mark_price(mint, 1.10)
+        self.assertIsNone(bot.exit_signal(mint))
+        bot.mark_price(mint, 1.50)
+        bot.mark_price(mint, 1.25)
         sig = bot.exit_signal(mint)
         self.assertEqual(sig["reason"], "Trailing Stop")
 
@@ -100,14 +103,14 @@ class AutoEngineTest(unittest.TestCase):
     def test_autopilot_sizing_scales_with_balance(self) -> None:
         small = autopilot_sizing(0.05)
         self.assertEqual(small["min_sol_reserve"], 0.015)
-        self.assertEqual(small["max_open_positions"], 1)
+        self.assertEqual(small["max_open_positions"], 2)
         self.assertGreaterEqual(small["buy_amount_sol"], 0.005)
         self.assertLessEqual(small["buy_amount_sol"], 0.25)
         tiny = autopilot_sizing(0.03)
         self.assertEqual(tiny["min_sol_reserve"], 0.008)
         big = autopilot_sizing(2.0)
-        self.assertEqual(big["max_open_positions"], 3)
-        self.assertAlmostEqual(big["buy_amount_sol"], min(0.25, (2.0 - 0.015) * 0.15), places=6)
+        self.assertEqual(big["max_open_positions"], 2)
+        self.assertAlmostEqual(big["buy_amount_sol"], 2.0 * 0.015, places=6)
         defensive = autopilot_sizing(2.0, 0.6)
         self.assertLess(defensive["buy_amount_sol"], big["buy_amount_sol"])
 
@@ -162,6 +165,13 @@ class AutoEngineTest(unittest.TestCase):
         restored.switch_mode("live")
         self.assertIn("LiveMint11111111111111111111111111111", restored.positions)
 
+    def test_curve_impact_and_pump_fee_are_cost_realistic(self) -> None:
+        from auto_trader import curve_impact_pct
+        small = curve_impact_pct(0.1, 30.0, 1_073_000_000.0)
+        large = curve_impact_pct(2.0, 30.0, 1_073_000_000.0)
+        self.assertGreater(large, small)
+        self.assertGreater(sim_buy_debit(1.0, large), 1.0125)
+
     def test_sim_fees_and_slippage_reduce_proceeds(self) -> None:
         slip = sim_slippage_pct("abc")
         self.assertGreaterEqual(slip, 1.5)
@@ -192,10 +202,14 @@ class AutoEngineTest(unittest.TestCase):
     def test_readiness_never_ready_without_sample(self) -> None:
         early = readiness_score({"total_trades": 4, "wins": 4, "gross_win": 0.2, "gross_loss": 0.01, "realized_pnl": 0.19, "max_drawdown_pct": 2, "fees_paid": 0.01})
         self.assertEqual(early["label"], "BELUM SIAP (Masih Uji Coba)")
-        ready = readiness_score({"total_trades": 24, "wins": 14, "gross_win": 0.30, "gross_loss": 0.20, "realized_pnl": 0.10, "max_drawdown_pct": 12, "fees_paid": 0.04})
+        history = []
+        for i in range(30):
+            pnl = 0.02 if i % 3 else -0.01
+            history.append({"side": "sell", "pnl_sol": pnl, "pnl_pct": 8.0 if pnl > 0 else -6.0})
+        ready = readiness_score({"history": history, "equity_sol": 2.2, "start_sol": 2.0, "fees_paid": 0.04, "max_drawdown_pct": 8})
         self.assertEqual(ready["label"], "SIAP UJI LIVE (Modal Kecil)")
         mid = readiness_score({"total_trades": 22, "wins": 10, "gross_win": 0.12, "gross_loss": 0.11, "realized_pnl": 0.01, "max_drawdown_pct": 18, "fees_paid": 0.03})
-        self.assertEqual(mid["label"], "CUKUP BAIK")
+        self.assertEqual(mid["label"], "BELUM SIAP (Masih Uji Coba)")
 
     def test_restart_restores_desired_running_and_sim_ledger(self) -> None:
         bot = AutoTrader()
@@ -224,7 +238,9 @@ class AutoEngineTest(unittest.TestCase):
         mint = "MintRise1111111111111111111111111111"
         row = {
             "verdict": "PASSED", "score": 88, "bonding_pct": 22, "creator": "GoodDev",
-            "symbol": "RISE", "price_hist": [1.0, 1.02, 1.05],
+            "symbol": "RISE", "age_sec": 30, "unique_buyers": 9, "buyer_growth": 1,
+            "buys": 12, "sells": 4, "holders_status": "ok", "top10_holder_pct": 18,
+            "price_hist": [1.0, 1.02, 1.05],
         }
         bot.note_candidate(mint, row, 1.00, 40)
         bot.watch[mint]["first"] = time.time() - 10
@@ -254,12 +270,9 @@ class AutoEngineTest(unittest.TestCase):
         bot.open_position(mint, "RUN", 0.02, 1.0, 1)
         bot.positions[mint]["partial_tp_done"] = True
         bot.mark_price(mint, 1.85)
-        sig = bot.exit_signal(mint)
-        self.assertEqual(sig["reason"], "Second Take Profit")
-        bot.close_position(mint, 0.02, "Second Take Profit", 50.0)
-        self.assertTrue(bot.positions[mint]["second_tp_done"])
+        self.assertIsNone(bot.exit_signal(mint))
         bot.mark_price(mint, 2.10)
-        bot.mark_price(mint, 1.80)
+        bot.mark_price(mint, 1.75)
         sig = bot.exit_signal(mint)
         self.assertEqual(sig["reason"], "Trailing Stop")
 
@@ -268,7 +281,9 @@ class AutoEngineTest(unittest.TestCase):
         mint = "MintCut11111111111111111111111111111"
         bot.open_position(mint, "CUT", 0.02, 1.0, 1)
         bot.mark_price(mint, 0.91)
-        self.assertEqual(bot.exit_signal(mint)["reason"], "Fast Cut")
+        self.assertIsNone(bot.exit_signal(mint))
+        bot.mark_price(mint, 0.79)
+        self.assertEqual(bot.exit_signal(mint)["reason"], "Hard Stop Loss")
         mint2 = "MintStall111111111111111111111111111"
         bot.open_position(mint2, "STL", 0.02, 1.0, 1)
         bot.positions[mint2]["opened_at"] = time.time() - 200
@@ -281,11 +296,12 @@ class AutoEngineTest(unittest.TestCase):
         bot = AutoTrader()
         bot.config["min_analyst_score"] = 70
         bot.config["confirm_sec"] = 0
-        row = {"verdict": "PASSED", "score": 90, "bonding_pct": 20, "creator": "Dev", "dev_sold": True, "trade_samples": 0}
+        row = {"verdict": "PASSED", "score": 90, "bonding_pct": 28, "creator": "Dev", "dev_sold": True, "age_sec": 30, "trade_samples": 0}
         self.assertEqual(bot.entry_ready("MintDev", row, 1.0, 30), "dev sold early")
-        row = {"verdict": "PASSED", "score": 90, "bonding_pct": 20, "creator": "Dev", "top10_holder_pct": 48}
+        row = {"verdict": "PASSED", "score": 90, "bonding_pct": 28, "creator": "Dev", "age_sec": 30, "holders_status": "ok", "top10_holder_pct": 48}
         self.assertEqual(bot.entry_ready("MintTop", row, 1.0, 30), "anti-rug flag")
-        row = {"verdict": "PASSED", "score": 90, "bonding_pct": 20, "creator": "Dev", "copycat": True}
+        row = {"verdict": "PASSED", "score": 90, "bonding_pct": 28, "creator": "Dev", "age_sec": 30, "copycat": True,
+               "unique_buyers": 9, "buyer_growth": 1, "buys": 12, "sells": 4}
         self.assertEqual(bot.entry_ready("MintCopy", row, 1.0, 30), "copycat launch")
 
     def test_readiness_lists_criteria(self) -> None:
@@ -305,7 +321,9 @@ class AutoEngineTest(unittest.TestCase):
         bot.config["min_analyst_score"] = 74
         bot.config["confirm_sec"] = 0
         mint = "MintScore111111111111111111111111111"
-        row = {"verdict": "PASSED", "score": 76, "bonding_pct": 20, "creator": "Dev", "price_hist": [1.0, 1.04]}
+        row = {"verdict": "PASSED", "score": 76, "bonding_pct": 28, "creator": "Dev", "age_sec": 30,
+               "unique_buyers": 9, "buyer_growth": 1, "buys": 12, "sells": 4, "holders_status": "ok",
+               "top10_holder_pct": 16, "price_hist": [1.0, 1.04]}
         bot.note_candidate(mint, row, 1.0, 40)
         bot.watch[mint]["first"] = time.time() - 10
         bot.note_candidate(mint, row, 1.02, 40.5)
@@ -342,13 +360,15 @@ class AutoEngineTest(unittest.TestCase):
     def test_aggressive_profile_allows_more_positions(self) -> None:
         balanced = autopilot_sizing(0.5, aggressive=False)
         aggressive = autopilot_sizing(0.5, aggressive=True)
-        self.assertGreaterEqual(aggressive["max_open_positions"], 4)
-        self.assertLessEqual(balanced["max_open_positions"], 3)
+        self.assertEqual(aggressive["max_open_positions"], 2)
+        self.assertEqual(balanced["max_open_positions"], 2)
         bot = AutoTrader()
         self.assertEqual(bot.aggression, "aggressive")
         bot.refresh_autopilot(0.5, 0.1)
-        self.assertEqual(bot.config["confirm_sec"], 1.0)
-        self.assertGreaterEqual(int(bot.config["max_open_positions"]), 4)
+        self.assertEqual(bot.config["confirm_sec"], 20.0)
+        self.assertEqual(int(bot.config["max_open_positions"]), 2)
+        self.assertEqual(bot.config["stop_loss_pct"], 20.0)
+        self.assertAlmostEqual(bot.config["daily_loss_limit_sol"], round(bot.day_start_balance * 0.05, 6), places=5)
 
     def test_filter_recounts_when_passed_token_dumps(self) -> None:
         from filters import SevenCheckEngine
@@ -402,8 +422,9 @@ class AutoEngineTest(unittest.TestCase):
         bot.config["confirm_sec"] = 0
         bot.config["buy_amount_sol"] = 8.0
         mint = "MintEdgeCurve111111111111111111111"
-        row = {"verdict": "PASSED", "score": 90, "bonding_pct": 18, "creator": "Dev",
-               "v_sol": 32.0, "price_hist": [1.0, 1.02, 1.04]}
+        row = {"verdict": "PASSED", "score": 90, "bonding_pct": 28, "creator": "Dev", "age_sec": 30,
+               "unique_buyers": 9, "buyer_growth": 1, "buys": 12, "sells": 4, "holders_status": "ok",
+               "top10_holder_pct": 16, "v_sol": 32.0, "price_hist": [1.0, 1.02, 1.04]}
         bot.note_candidate(mint, row, 1.0, 32)
         bot.watch[mint]["first"] = time.time() - 10
         bot.note_candidate(mint, row, 1.02, 33)
@@ -419,12 +440,12 @@ class AutoEngineTest(unittest.TestCase):
         bot.config["max_bonding_pct"] = 55
         bot.config["max_mcap_sol"] = 80
         mint = "MintRunnerMcap111111111111111111111"
-        row = {"verdict": "PASSED", "score": 90, "bonding_pct": 62, "creator": "Dev", "price_hist": [1.0, 1.02, 1.05]}
+        row = {"verdict": "PASSED", "score": 90, "bonding_pct": 62, "creator": "Dev", "age_sec": 30, "price_hist": [1.0, 1.02, 1.05]}
         bot.note_candidate(mint, row, 1.0, 100)
         bot.watch[mint]["first"] = time.time() - 10
         bot.note_candidate(mint, row, 1.03, 102)
         bot.note_candidate(mint, row, 1.05, 104)
-        self.assertIsNone(bot.entry_ready(mint, row, 1.05, 104))
+        self.assertEqual(bot.entry_ready(mint, row, 1.05, 104), "bonding window")
 
     def test_stop_exit_starts_mint_cooldown(self) -> None:
         bot = AutoTrader()
@@ -442,13 +463,16 @@ class AutoEngineTest(unittest.TestCase):
         bot.mark_price(mint, 1.30)
         bot.mark_price(mint, 1.14)
         self.assertIsNone(bot.exit_signal(mint))
+        bot.mark_price(mint, 1.50)
         bot.positions[mint]["exit_flags"] = {"sell_spike": True}
+        bot.mark_price(mint, 1.30)
         self.assertEqual(bot.exit_signal(mint)["reason"], "Trailing Stop")
 
     def test_token_safety_gate_rejects_freeze_authority(self) -> None:
         bot = AutoTrader()
         bot.config["min_analyst_score"] = 70
-        row = {"verdict": "PASSED", "score": 90, "bonding_pct": 20, "creator": "Dev",
+        row = {"verdict": "PASSED", "score": 90, "bonding_pct": 28, "creator": "Dev", "age_sec": 30,
+               "unique_buyers": 9, "buyer_growth": 1, "buys": 12, "sells": 4,
                "goplus": {"status": "ok", "risky": True, "flags": ["freeze authority active"]}}
         self.assertEqual(bot.entry_ready("MintSafe", row, 1.0, 30), "token safety gate: freeze_auth")
 
@@ -469,8 +493,9 @@ class AutoEngineTest(unittest.TestCase):
         bot.config["min_analyst_score"] = 70
         bot.config["confirm_sec"] = 0
         mint = "MintDip1111111111111111111111111111"
-        ready_row = {"verdict": "PASSED", "score": 90, "bonding_pct": 22, "creator": "Dev",
-                     "unique_buyers": 5, "buys": 8, "sells": 3, "trade_samples": 6, "price_hist": prices}
+        ready_row = {"verdict": "PASSED", "score": 90, "bonding_pct": 28, "creator": "Dev", "age_sec": 30,
+                     "unique_buyers": 9, "buyer_growth": 1, "buys": 12, "sells": 4, "trade_samples": 16,
+                     "holders_status": "ok", "top10_holder_pct": 16, "price_hist": prices}
         for px in prices:
             bot.note_candidate(mint, ready_row, px, 42)
         bot.watch[mint]["first"] = time.time() - 10
@@ -482,8 +507,12 @@ class AutoEngineTest(unittest.TestCase):
         bot.open_position(mint, "BES", 0.02, 1.0, 1)
         bot.mark_price(mint, 1.24)
         self.assertIsNone(bot.exit_signal(mint))
+        self.assertFalse(bot.positions[mint]["be_armed"])
+        bot.mark_price(mint, 1.42)
+        bot.positions[mint]["partial_tp_done"] = True
+        self.assertIsNone(bot.exit_signal(mint))
         self.assertTrue(bot.positions[mint]["be_armed"])
-        bot.mark_price(mint, 1.06)
+        bot.mark_price(mint, 1.02)
         self.assertEqual(bot.exit_signal(mint)["reason"], "Break-Even Shield")
 
     def test_closed_trade_records_pnl_and_hold(self) -> None:
@@ -504,7 +533,9 @@ class AutoEngineTest(unittest.TestCase):
         bot.config["min_analyst_score"] = 70
         bot.config["confirm_sec"] = 0
         mint = "MintFake111111111111111111111111111"
-        row = {"verdict": "PASSED", "score": 90, "bonding_pct": 22, "creator": "Dev", "price_hist": [1.0, 1.2, 1.1]}
+        row = {"verdict": "PASSED", "score": 90, "bonding_pct": 28, "creator": "Dev", "age_sec": 30,
+               "unique_buyers": 9, "buyer_growth": 1, "buys": 12, "sells": 4, "holders_status": "ok",
+               "top10_holder_pct": 16, "price_hist": [1.0, 1.2, 1.1]}
         bot.note_candidate(mint, row, 1.0, 40)
         bot.watch[mint]["first"] = time.time() - 10
         bot.note_candidate(mint, row, 1.2, 42)
@@ -569,7 +600,7 @@ class AutoEngineTest(unittest.TestCase):
         bot = AutoTrader()
         bot.config["min_analyst_score"] = 70
         bot.config["confirm_sec"] = 0
-        row = {"verdict": "PASSED", "score": 90, "bonding_pct": 20, "creator": "Dev",
+        row = {"verdict": "PASSED", "score": 90, "bonding_pct": 28, "creator": "Dev", "age_sec": 30,
                "trade_samples": 5, "buys": 6, "sells": 1, "unique_buyers": 1, "v_sol": 30}
         self.assertEqual(bot.entry_ready("MintWash", row, 1.0, 30), "few buyers")
         self.assertEqual(net_edge_block({"v_sol": 3, "score": 90}, 3, 0.02, 4.0, 0.0001), "edge below round-trip cost")
@@ -636,7 +667,7 @@ class AutoEngineTest(unittest.TestCase):
         }
         bot.note_candidate(mint, row, 1.0, 32)
         bot.watch[mint]["first"] = time.time() - 2
-        self.assertIsNone(bot.entry_ready(mint, row, 1.0, 32))
+        self.assertEqual(bot.entry_ready(mint, row, 1.0, 32), "bonding window")
 
     def test_mark_equity_keeps_open_position_capital(self) -> None:
         bot = AutoTrader()
@@ -668,7 +699,8 @@ class AutoEngineTest(unittest.TestCase):
         mint = "MintShortHist111111111111111111111"
         row = {
             "verdict": "PASSED", "score": 90, "bonding_pct": 22, "creator": "Dev",
-            "symbol": "TICK", "price_hist": [1.0, 1.01],
+            "symbol": "TICK", "age_sec": 30, "bonding_pct": 28, "unique_buyers": 9, "buyer_growth": 1,
+            "buys": 12, "sells": 4, "holders_status": "ok", "top10_holder_pct": 16, "price_hist": [1.0, 1.01],
         }
         bot.note_candidate(mint, row, 1.00, 40)
         bot.watch[mint]["first"] = time.time() - 10
@@ -713,10 +745,20 @@ class AutoEngineTest(unittest.TestCase):
                 info["mcap_sol"] = 36.0
                 info["hist"] = [[time.time(), 36.0], [time.time(), 36.4]]
                 info["goplus"] = {"status": "ok", "risky": False, "flags": []}
+                info["created"] = time.time() - 30
+                info["holders"] = {"status": "ok", "top10_pct": 18.0, "top10_warning": False}
+                info["row"]["unique_buyers"] = 10
+                info["row"]["buyer_growth"] = 1
+                info["row"]["buys"] = 16
+                info["row"]["sells"] = 6
+                info["row"]["trade_samples"] = 22
+                info["row"]["v_sol"] = 36.0
+                info["hist"] = [[time.time(), p] for p in (40.0, 44.0, 48.0, 42.0, 39.0, 43.0, 46.0)]
+                server.auto.watch[mint] = {"first": time.time() - 25, "prices": [0.000040, 0.000044, 0.000048, 0.000042, 0.000039, 0.000043, 0.000046], "score": 92, "symbol": "LOOP", "mcap_sol": 46}
             with mock.patch.object(server, "persist_auto", lambda: None):
                 task = asyncio.create_task(server.auto_engine_loop())
                 try:
-                    deadline = time.time() + 12
+                    deadline = time.time() + 16
                     while time.time() < deadline:
                         if mint in server.auto.positions:
                             break
@@ -724,7 +766,7 @@ class AutoEngineTest(unittest.TestCase):
                     self.assertIn(mint, server.auto.positions)
                     entry = float(server.auto.positions[mint]["entry_price"])
                     async with server.bot.lock:
-                        server.bot.tokens[mint]["price_sol"] = entry * 0.80
+                        server.bot.tokens[mint]["price_sol"] = entry * 0.75
                     deadline = time.time() + 8
                     while time.time() < deadline:
                         sold = any(h.get("side") == "sell" and h.get("mint") == mint for h in server.auto.history)
@@ -801,9 +843,12 @@ class AutoEngineTest(unittest.TestCase):
         server.bot.tokens[mint] = {
             "goplus": {"status": "error", "risky": False, "flags": []},
             "holders": {"status": "error", "error": "rpc_429", "top10_pct": None},
-            "row": {"sniper_risk": True, "top10_holder_pct": None},
+            "row": {"sniper_risk": False, "top10_holder_pct": None, "unique_buyers": 9},
         }
         self.assertIsNone(server.token_safety_block(mint, server.bot.tokens[mint]["row"]))
+        server.bot.tokens[mint]["row"]["sniper_risk"] = True
+        self.assertEqual(server.token_safety_block(mint, server.bot.tokens[mint]["row"]), "token safety gate: sniper")
+        server.bot.tokens[mint]["row"]["sniper_risk"] = False
         server.bot.tokens[mint]["goplus"] = {"status": "ok", "risky": True, "flags": ["freeze authority active"]}
         self.assertEqual(
             server.token_safety_block(mint, server.bot.tokens[mint]["row"]),

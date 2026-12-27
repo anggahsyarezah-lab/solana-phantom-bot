@@ -75,9 +75,11 @@ SKIM_FRACTION = 0.30
 SIM_START_IDR = 83_000_000.0
 USD_IDR_FALLBACK = 16550.0
 SOL_USD_FALLBACK = 150.0
-SIM_IDR_EPOCH = 83_000_000
-SIM_FEE_PCT = 0.01
+SIM_IDR_EPOCH = 83_000_002
+SIM_FEE_PCT = 0.0125
 SIM_PRIORITY_SOL = 0.0002
+SIM_FILL_LATENCY_MS = 1000.0
+PUMP_FEE_PCT = 1.25
 
 
 def sol_to_idr(sol: float, sol_usd: float, usd_idr: float) -> float:
@@ -99,8 +101,35 @@ SIM_START_SOL = sim_start_sol()
 
 
 def sim_slippage_pct(nonce: str) -> float:
+    """Fallback impact only when curve reserves are missing. Prefer curve_impact_pct."""
     n = sum(ord(ch) for ch in str(nonce)) % 2001
     return 1.5 + (n / 1000.0)
+
+
+def curve_impact_pct(amount_sol: float, v_sol: float, v_tokens: float = 0.0) -> float:
+    """Constant-product price impact for a SOL buy against pump.fun virtual reserves."""
+    amount = max(0.0, float(amount_sol))
+    sol = float(v_sol or 0)
+    tokens = float(v_tokens or 0)
+    if amount <= 0 or sol <= 0:
+        return 2.0
+    if tokens <= 0:
+        tokens = 1_073_000_000.0
+    spot = sol / tokens
+    out = tokens * amount / (sol + amount)
+    if out <= 0 or spot <= 0:
+        return 2.0
+    avg = amount / out
+    return max(0.0, (avg / spot - 1.0) * 100.0)
+
+
+def curve_sell_sol(token_amount: float, v_sol: float, v_tokens: float) -> float:
+    tokens = max(0.0, float(token_amount))
+    sol = float(v_sol or 0)
+    supply = float(v_tokens or 0)
+    if tokens <= 0 or sol <= 0 or supply <= 0:
+        return 0.0
+    return sol * tokens / (supply + tokens)
 
 
 def sim_buy_debit(amount_sol: float, slip_pct: float) -> float:
@@ -141,26 +170,40 @@ def new_ledger(mode: str) -> Dict[str, Any]:
 
 
 def readiness_score(ledger: Dict[str, Any]) -> Dict[str, Any]:
-    trades = int(ledger.get("lifetime_trades") or ledger.get("total_trades") or 0)
-    wins = int(ledger.get("lifetime_wins") or ledger.get("wins") or 0)
+    history = ledger.get("history") or []
+    sells = [h for h in history if isinstance(h, dict) and h.get("side") == "sell" and h.get("pnl_sol") is not None]
+    pnls = [float(h.get("pnl_sol") or 0) for h in sells]
+    pcts = [float(h.get("pnl_pct") or 0) for h in sells]
+    trades = len(pnls) if pnls else int(ledger.get("lifetime_trades") or ledger.get("total_trades") or 0)
+    wins = sum(1 for x in pnls if x > 0) if pnls else int(ledger.get("lifetime_wins") or ledger.get("wins") or 0)
     win_rate = (wins / trades * 100.0) if trades else 0.0
-    gross_win = float(ledger.get("gross_win") or 0)
-    gross_loss = float(ledger.get("gross_loss") or 0)
+    gross_win = sum(x for x in pnls if x > 0) if pnls else float(ledger.get("gross_win") or 0)
+    gross_loss = abs(sum(x for x in pnls if x < 0)) if pnls else float(ledger.get("gross_loss") or 0)
     if gross_loss > 0:
         profit_factor = gross_win / gross_loss
     elif gross_win > 0:
         profit_factor = 99.0
     else:
         profit_factor = 0.0
-    net = float(ledger.get("realized_pnl") or 0)
+    net = sum(pnls) if pnls else float(ledger.get("realized_pnl") or 0)
     dd = float(ledger.get("max_drawdown_pct") or 0)
     fees = float(ledger.get("fees_paid") or 0)
-    if trades < 20 or net <= 0 or profit_factor < 1.05 or dd > 30:
-        label = "BELUM SIAP (Masih Uji Coba)"
-    elif trades >= 20 and win_rate >= 48 and profit_factor >= 1.2 and net > 0 and dd <= 20:
+    equity = float(ledger.get("equity_sol") or 0)
+    start = float(ledger.get("start_sol") or 0)
+    equity_ok = equity > start if start > 0 and equity > 0 else net > 0
+    worst = min(pcts) if pcts else 0.0
+    ranked = sorted(pnls, reverse=True)
+    without_best = sum(ranked[3:]) if len(ranked) > 3 else (sum(ranked) if ranked else 0.0)
+    later = pnls[len(pnls) // 2:] if pnls else []
+    later_net = sum(later) if later else 0.0
+    sample_ok = trades >= 30
+    robust_ok = bool(pnls) and without_best > 0 and later_net > 0
+    loss_ok = (not pcts) or worst >= -25.0
+    ready_live = sample_ok and equity_ok and profit_factor >= 1.2 and robust_ok and loss_ok
+    if ready_live:
         label = "SIAP UJI LIVE (Modal Kecil)"
     else:
-        label = "CUKUP BAIK"
+        label = "BELUM SIAP (Masih Uji Coba)"
     return {
         "trades": trades,
         "win_rate": round(win_rate, 1),
@@ -169,15 +212,20 @@ def readiness_score(ledger: Dict[str, Any]) -> Dict[str, Any]:
         "net_pnl_sol": round(net, 6),
         "fee_impact_sol": round(fees, 6),
         "avg_win_sol": round(gross_win / wins, 6) if wins else 0.0,
-        "avg_loss_sol": round(gross_loss / max(int(ledger.get("lifetime_losses") or (trades - wins)), 1), 6) if gross_loss else 0.0,
+        "avg_loss_sol": round(gross_loss / max(trades - wins, 1), 6) if gross_loss else 0.0,
+        "worst_trade_pct": round(worst, 2),
+        "without_best3_sol": round(without_best, 6),
+        "later_half_sol": round(later_net, 6),
+        "ready_live": ready_live,
         "label": label,
-        "note": "Hasil SIM setelah fee dan slippage. Ini bukan jaminan profit.",
+        "note": "Hasil SIM setelah fee kurva, fee pump.fun 1,25%, dan latensi isi. Ini bukan jaminan profit.",
         "criteria": [
-            {"name": "Minimal 20 trade SIM", "ok": trades >= 20, "detail": f"{trades}/20"},
-            {"name": "Win rate minimal 48%", "ok": win_rate >= 48, "detail": f"{win_rate:.1f}%"},
+            {"name": "Minimal 30 trade SIM tertutup", "ok": sample_ok, "detail": f"{trades}/30"},
+            {"name": "Ekuitas di atas Rp 83.000.000", "ok": equity_ok, "detail": f"{net:+.4f} SOL"},
             {"name": "Profit factor minimal 1.20", "ok": profit_factor >= 1.2, "detail": f"{profit_factor:.2f}"},
-            {"name": "PnL bersih positif", "ok": net > 0, "detail": f"{net:+.4f} SOL"},
-            {"name": "Max drawdown maksimal 20%", "ok": dd <= 20, "detail": f"{dd:.1f}%"},
+            {"name": "Tetap positif tanpa 3 trade terbaik", "ok": bool(pnls) and without_best > 0, "detail": f"{without_best:+.4f} SOL"},
+            {"name": "Paruh akhir sampel positif", "ok": bool(later) and later_net > 0, "detail": f"{later_net:+.4f} SOL"},
+            {"name": "Rugi satu trade maksimal 25%", "ok": loss_ok, "detail": f"{worst:.1f}%"},
         ],
     }
 
@@ -196,25 +244,13 @@ def autopilot_sizing(balance: float, size_mult: float = 1.0, aggressive: bool = 
     buy = max(0.005, min(buy_cap, buy)) if tradable >= 0.005 else 0.0
     if buy > tradable:
         buy = tradable
-    if aggressive:
-        if tradable < 0.06:
-            max_pos = 2
-        elif tradable < 0.20:
-            max_pos = 3
-        elif tradable < 0.60:
-            max_pos = 4
-        else:
-            max_pos = 5
-        buy = tradable * 0.12 * max(0.1, float(size_mult))
-        buy = max(0.005, min(buy_cap, buy)) if tradable >= 0.005 else 0.0
-        if buy > tradable:
-            buy = tradable
-    elif tradable < 0.08:
-        max_pos = 1
-    elif tradable < 0.25:
-        max_pos = 2
-    else:
-        max_pos = 3
+    # Same fractional size in SIM and LIVE: 1.5% of equity, never more than 2%.
+    max_pos = 2
+    frac = min(0.02, max(0.01, 0.015 * max(0.1, float(size_mult))))
+    buy = balance * frac
+    buy = max(0.005, buy) if tradable >= 0.005 else 0.0
+    if buy > tradable:
+        buy = tradable
     return {
         "min_sol_reserve": reserve,
         "tradable_sol": round(tradable, 6),
@@ -238,8 +274,10 @@ LIVE_HARD_TRADE_CAP_SOL = 0.08
 DUST_TOKEN_AMOUNT = 1.0
 
 
-BE_ARM_PCT = 22.0
-BE_FLOOR_PCT = 7.0
+BE_ARM_PCT = 40.0
+BE_FLOOR_PCT = 3.0
+TRAIL_ARM_PCT = 40.0
+HARD_STOP_PCT = 20.0
 
 
 def dip_reclaim_ready(prices: List[float], row: Dict[str, Any]) -> bool:
@@ -479,6 +517,8 @@ class AutoTrader:
         self.skip_logged: Set[str] = set()
         self.skip_counts: Dict[str, int] = {}
         self.tokens_seen = 0
+        self.pending_sim = None
+        self.jito_status = "fallback rpc"
         self.entry_checks = 0
         self.last_entry_reason = ""
         self.loop_ticks = 0
@@ -551,6 +591,10 @@ class AutoTrader:
             "lifetime_trades": self.lifetime_trades,
             "best_trade_pct": self.best_trade_pct,
             "realized_pnl": self.realized_pnl,
+            "equity_sol": (self.sim_balance if self.execution_mode == "sim" else self.last_balance) + sum(
+                float(p.get("entry_sol") or 0) * (1.0 + float(p.get("pnl_pct") or 0) / 100.0) for p in self.positions.values()
+            ),
+            "start_sol": float(self.day_start_balance or SIM_START_SOL),
             "fees_paid": self.fees_paid,
             "gross_win": self.gross_win,
             "gross_loss": self.gross_loss,
@@ -615,6 +659,8 @@ class AutoTrader:
             "lifetime_trades": sim.get("lifetime_trades") or 0,
         }
         fresh = new_ledger("sim")
+        if int(self.sim_idr_epoch or 0) < 83_000_002:
+            lifetime = {"lifetime_wins": 0, "lifetime_losses": 0, "lifetime_trades": 0}
         fresh.update(lifetime)
         fresh["balance"] = start
         fresh["peak_equity"] = start
@@ -694,29 +740,27 @@ class AutoTrader:
             reserve = max(reserve, LIVE_GAS_FLOOR_SOL)
         buy = float(sized["buy_amount_sol"])
         if self.execution_mode == "live":
-            buy = min(buy, LIVE_HARD_TRADE_CAP_SOL, max(0.0, self.last_balance * 0.20))
+            buy = min(buy, max(0.0, self.last_balance * 0.02))
         self.config["min_sol_reserve"] = reserve
         self.config["buy_amount_sol"] = buy
-        sim_ceiling = max(0.25, float(sized["buy_amount_sol"]))
-        self.config["buy_amount_ceiling_sol"] = LIVE_HARD_TRADE_CAP_SOL if self.execution_mode == "live" else sim_ceiling
-        self.config["max_open_positions"] = sized["max_open_positions"]
+        self.config["buy_amount_ceiling_sol"] = max(buy, 0.005)
+        self.config["max_open_positions"] = 2
         start = self.day_start_balance or self.last_balance
-        self.config["daily_loss_limit_sol"] = max(0.005, round(start * 0.25, 6))
+        self.config["daily_loss_limit_sol"] = max(0.005, round(start * 0.05, 6))
         self.config["slippage_bps"] = self.slippage_bps_live
         self.config["slippage_pct"] = self.slippage_bps_live / 100.0
         self.config["priority_fee_sol"] = self.priority_fee_live
         self.config["consecutive_loss_limit"] = 3
         self.config["consecutive_loss_pause_sec"] = 300.0
-        if self.aggression == "aggressive":
-            self.config["confirm_sec"] = 1.0
-            self.config["min_momentum"] = 0.15
-            self.config["min_analyst_score"] = min(float(self.config["min_analyst_score"]), 72.0)
-            self.config["partial_tp_pct"] = min(float(self.config["partial_tp_pct"]), 28.0)
-            self.config["trailing_stop_pct"] = min(float(self.config.get("trailing_stop_pct") or 15), 10.0)
-            self.config["stop_loss_pct"] = min(float(self.config["stop_loss_pct"]), 12.0)
-        else:
-            self.config["confirm_sec"] = 8.0
-            self.config["min_momentum"] = 0.4
+        self.config["confirm_sec"] = 20.0
+        self.config["min_momentum"] = 0.4
+        self.config["min_bonding_pct"] = 20.0
+        self.config["max_bonding_pct"] = 55.0
+        self.config["partial_tp_pct"] = 40.0
+        self.config["stop_loss_pct"] = HARD_STOP_PCT
+        self.config["trailing_stop_pct"] = 12.0
+        self.config["max_hold_sec"] = 120.0
+        self.config["max_hold_minutes"] = 2.0
 
     def bump_fees(self) -> None:
         self.slippage_bps_live = min(800.0, self.slippage_bps_live + 150.0)
@@ -1003,17 +1047,20 @@ class AutoTrader:
         max_bond = float(self.config["max_bonding_pct"])
         max_mcap = float(self.config["max_mcap_sol"])
         min_bond = float(self.config["min_bonding_pct"])
-        if self.execution_mode == "sim" and self.aggression == "aggressive":
-            max_bond = max(max_bond, 70.0)
-            max_mcap = max(max_mcap, 220.0)
-            min_bond = min(min_bond, 6.0)
+        min_bond = max(min_bond, 20.0)
+        max_bond = min(max_bond, 55.0) if max_bond > 0 else 55.0
         if bonding < min_bond or bonding > max_bond:
             return "bonding window"
+        age = float(row.get("age_sec") or 0)
+        if age < 20.0:
+            return "too early"
+        if row.get("bundle_risk") or row.get("sniper_risk"):
+            return "sniper or bundle"
         top10 = row.get("top10_holder_pct")
-        sniper_blocks = bool(row.get("sniper_risk")) and self.execution_mode == "live"
-        if row.get("holder_warning") or sniper_blocks or (top10 is not None and float(top10) >= 40.0):
+        holders_known = str(row.get("holders_status") or "") == "ok" and top10 is not None
+        if holders_known and (row.get("holder_warning") or float(top10) >= 40.0):
             return "anti-rug flag"
-        if row.get("dev_sold"):
+        if row.get("dev_sold") or row.get("cluster_dump"):
             return "dev sold early"
         gp = row.get("goplus") or {}
         flags = " ".join(str(x).lower() for x in (gp.get("flags") or []))
@@ -1031,21 +1078,14 @@ class AutoTrader:
         unique = int(row.get("unique_buyers") or 0)
         buys = float(row.get("buys") or 0)
         sells = float(row.get("sells") or 0)
-        if samples >= 3 and unique and unique < 3:
+        if unique < 8:
             return "few buyers"
-        if unique <= 2 and buys >= 4:
-            return "wash trading"
-        if samples >= 4:
-            if buys / max(sells, 1.0) < 1.2:
-                return "weak buy pressure"
-            if unique < 3:
-                return "few buyers"
-            if unique <= 1 and buys >= 4:
-                return "single wallet pump"
-            if traction_score(row) < 45:
-                return "weak traction"
-            if unique < 4 and float(row.get("buyer_growth") or 0) <= 0:
-                return "buyers not growing"
+        if float(row.get("buyer_growth") or 0) <= 0 and unique < 12:
+            return "buyers not growing"
+        if buys / max(sells, 1.0) < 1.8:
+            return "weak buy pressure"
+        if not holders_known and (unique < 8 or row.get("dev_sold")):
+            return "holder data unknown"
         buy_for_edge = float(self.config.get("buy_amount_sol") or 0.02)
         liquidity = float(row.get("v_sol") or mcap_sol or 0)
         if liquidity > 0:
@@ -1070,35 +1110,14 @@ class AutoTrader:
             prices = hist[-12:]
         else:
             prices = watch_prices or ([price] if price > 0 else [])
-        reclaim = dip_reclaim_ready(prices if len(prices) >= 5 else hist, row)
-        if reclaim:
+        series = prices if len(prices) >= 5 else hist
+        if dip_reclaim_ready(series, row):
             return None
-        sim_aggressive = self.execution_mode == "sim" and self.aggression == "aggressive"
-        if sim_aggressive:
-            buys = float(row.get("buys") or 0)
-            sells = float(row.get("sells") or 0)
-            reserve_sol = float(row.get("v_sol") or mcap_sol or 0)
-            bonding_now = float(row.get("bonding_pct") or 0)
-            strong = buys >= sells and reserve_sol >= 28.0 and bonding_now >= 6.0
-            if not prices:
-                return "confirming ticks"
-            if len(prices) < 2 and not strong:
-                return "confirming ticks"
-            if len(prices) >= 2 and prices[-1] < prices[-2]:
-                return "fakeout"
-            if len(prices) >= 2 and prices[-1] < prices[0]:
-                return "no momentum"
-            return None
-        if self.aggression == "aggressive" and len(prices) < 3:
-            return "confirming ticks"
-        if len(prices) >= 3 and not (prices[-1] > prices[-2] > prices[-3]):
+        if len(series) >= 2 and series[-1] < series[-2]:
             return "fakeout"
-        if len(prices) < 2 or prices[-1] <= prices[0]:
-            return "no momentum"
-        mom = (prices[-1] / prices[0] - 1.0) * 100.0
-        if mom < float(self.config["min_momentum"]):
-            return "weak momentum"
-        return None
+        if len(series) >= 2 and series[-1] >= series[-2]:
+            return None
+        return "waiting dip reclaim"
 
     def open_position(self, mint: str, symbol: str, entry_sol: float, price: float, token_amount: float, creator: str = "") -> None:
         self.positions[mint] = {
@@ -1130,43 +1149,34 @@ class AutoTrader:
         age = time.time() - float(p["opened_at"])
         cfg = self.config
         info_flags = p.get("exit_flags") or {}
-        if info_flags.get("dev_sold") or info_flags.get("sell_cascade"):
+        if info_flags.get("dev_sold") or info_flags.get("cluster_dump") or info_flags.get("sell_cascade"):
             return {"pct": 100.0, "reason": "Emergency Exit"}
-        if pnl <= -float(cfg["stop_loss_pct"]):
+        stop = min(22.0, max(18.0, float(cfg.get("stop_loss_pct") or HARD_STOP_PCT)))
+        if pnl <= -stop:
+            p["stop_gap_pct"] = round(pnl, 2)
             return {"pct": 100.0, "reason": "Hard Stop Loss"}
-        if age <= 90 and pnl <= -8.0:
-            return {"pct": 100.0, "reason": "Fast Cut"}
-        stall_after = 90.0 if self.aggression == "aggressive" else 180.0
+        stall_after = 120.0
         if age >= stall_after and float(p.get("peak_pnl_pct") or 0) < 3.0 and pnl <= 0:
             return {"pct": 100.0, "reason": "Stalled Entry"}
-        if peak >= BE_ARM_PCT:
+        if peak >= BE_ARM_PCT or p.get("partial_tp_done"):
             p["be_armed"] = True
         if p.get("be_armed") and pnl <= BE_FLOOR_PCT and pnl < peak:
             return {"pct": 100.0, "reason": "Break-Even Shield"}
-        if (not p.get("partial_tp_done")) and pnl >= float(cfg["partial_tp_pct"]):
-            return {"pct": float(cfg["partial_tp_sell_pct"]), "reason": "Partial Take Profit"}
-        if p.get("partial_tp_done") and (not p.get("second_tp_done")) and pnl >= float(cfg["partial_tp_pct"]) + 40.0:
-            return {"pct": 50.0, "reason": "Second Take Profit"}
-        if pnl >= float(cfg["full_tp_pct"]):
+        if (not p.get("partial_tp_done")) and pnl >= float(cfg.get("partial_tp_pct") or 40.0):
+            # Sell enough of the runner to recover capital plus round-trip fees.
+            recover = min(90.0, max(55.0, 100.0 / (1.0 + pnl / 100.0) + 8.0))
+            return {"pct": round(recover, 1), "reason": "Partial Take Profit"}
+        if pnl >= float(cfg.get("full_tp_pct") or 120.0):
             return {"pct": 100.0, "reason": "Full Take Profit"}
-        trail = float(cfg.get("trailing_stop_pct") or cfg["trail_drop_pct"])
-        if peak >= 80:
-            trail = min(trail, 7.0)
-        elif peak >= 40:
-            trail = min(trail, 9.0)
-        elif peak >= BE_ARM_PCT or p.get("partial_tp_done"):
-            trail = min(trail, 12.0)
-        if p.get("be_armed") and info_flags.get("healthy_runner") and not info_flags.get("sell_spike"):
-            trail = max(trail, 14.0)
-        if info_flags.get("sell_spike"):
-            trail = min(trail, 6.0)
-        if pnl > 0 and peak > 0:
+        if peak >= TRAIL_ARM_PCT:
+            trail = float(cfg.get("trailing_stop_pct") or 12.0)
+            if info_flags.get("sell_spike"):
+                trail = min(trail, 8.0)
             peak_price = float(p.get("peak_price") or 0)
             live = float(p.get("live_price") or 0)
             if peak_price > 0 and live <= peak_price * (1.0 - trail / 100.0):
                 return {"pct": 100.0, "reason": "Trailing Stop"}
-        hold = float(cfg.get("max_hold_minutes") or 15) * 60.0
-        if age >= hold and pnl < float(cfg["partial_tp_pct"]):
+        if age >= stall_after and not p.get("partial_tp_done") and pnl < 8.0:
             return {"pct": 100.0, "reason": "Max Hold Time"}
         return None
 
@@ -1177,7 +1187,7 @@ class AutoTrader:
         frac = max(0.0, min(100.0, sold_pct)) / 100.0
         cost = float(p["entry_sol"]) * frac
         if self.execution_mode == "sim":
-            slip = sim_slippage_pct(mint + reason)
+            slip = float(p.get("exit_impact_pct") or sim_slippage_pct(mint + reason))
             gross = max(0.0, proceeds_sol)
             credit = sim_sell_credit(gross, slip)
             self.fees_paid += max(0.0, gross - credit)
@@ -1363,8 +1373,8 @@ class AutoTrader:
             self.blocked_creators[creator] = time.time()
             self.creator_blocklist.add(creator)
 
-    def apply_sim_buy(self, amount_sol: float, mint: str) -> float:
-        slip = sim_slippage_pct(mint)
+    def apply_sim_buy(self, amount_sol: float, mint: str, v_sol: float = 0.0, v_tokens: float = 0.0) -> float:
+        slip = curve_impact_pct(amount_sol, v_sol, v_tokens) if float(v_sol or 0) > 0 else sim_slippage_pct(mint)
         debit = sim_buy_debit(amount_sol, slip)
         if self.sim_balance < debit:
             raise RuntimeError("sim balance too low")
