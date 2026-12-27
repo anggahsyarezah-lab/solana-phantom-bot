@@ -32,17 +32,9 @@ def _session_secret() -> bytes:
     cached = getattr(_session_secret, "_cached", None)
     if cached is not None:
         return cached
-    # Persist the signing secret so a server restart does not invalidate sessions.
-    try:
-        import auth_store
-        stored = auth_store.get_meta("session_secret")
-        if stored:
-            cached = bytes.fromhex(stored)
-        else:
-            cached = secrets.token_bytes(32)
-            auth_store.set_meta("session_secret", cached.hex())
-    except Exception:
-        cached = secrets.token_bytes(32)
+    # Keep the signing key in process memory only. Session tokens themselves are
+    # random values stored as hashes, so a database read cannot mint a login.
+    cached = secrets.token_bytes(32)
     setattr(_session_secret, "_cached", cached)
     return cached
 

@@ -44,13 +44,16 @@ class AuthSessionTest(unittest.TestCase):
         self.assertEqual(restarted.consume("Wallet111111111111111111111111111111111", nonce), message)
         self.assertIsNone(restarted.consume("Wallet111111111111111111111111111111111", nonce))
 
-    def test_session_secret_is_stable_across_restart(self) -> None:
+    def test_session_secret_is_not_stored_in_the_database(self) -> None:
+        auth_store.set_meta("session_secret", "ab" * 32)
         first = auth._session_secret()
-        delattr(auth._session_secret, "_cached")
-        second = auth._session_secret()
-        self.assertEqual(first, second)
+        self.assertNotEqual(first.hex(), "ab" * 32)
+        self.assertEqual(auth_store.get_meta("session_secret"), "ab" * 32)
+        with mock.patch.dict(os.environ, {"SESSION_SECRET": "unit-test-session-secret"}, clear=False):
+            a = auth._session_secret()
+            b = auth._session_secret()
+        self.assertEqual(a, b)
         cookie = auth.mint_session_cookie("Wallet111111111111111111111111111111111")
-        delattr(auth._session_secret, "_cached")
         self.assertEqual(auth.read_session_cookie(cookie), "Wallet111111111111111111111111111111111")
 
     def test_frontend_never_auto_prompts_sign_message(self) -> None:

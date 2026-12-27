@@ -1942,6 +1942,11 @@ async def auto_engine_loop() -> None:
 async def lifespan(app: FastAPI):
     bot.event("feed", "ApexPump started (SIM paper trading; Phantom swaps are signed only in Phantom)")
     try:
+        import auth_store
+        auth_store.delete_meta("session_secret")
+    except Exception as e:
+        log.warning("session secret cleanup failed: %s", type(e).__name__)
+    try:
         payload = None
         last_err = None
         for _ in range(5):
@@ -2104,8 +2109,6 @@ def _session_wallet(request: Request) -> Optional[str]:
         pubkey = auth_store.read_session(token)
     except Exception:
         pubkey = None
-    if not pubkey:
-        pubkey = read_session_cookie(token)
     if pubkey and valid_pubkey(pubkey):
         return pubkey
     return None
@@ -2389,8 +2392,8 @@ async def api_auth_verify(request: Request):
         auth_store.save_session(token, pubkey, exp)
     except Exception as e:
         log.warning("session persist failed: %s", type(e).__name__)
-        token = mint_session_cookie(pubkey)
-    resp = JSONResponse({"ok": True, "authenticated": True, "publicKey": pubkey, "sessionToken": token})
+        return JSONResponse({"ok": False, "error": "session could not be saved"}, status_code=503)
+    resp = JSONResponse({"ok": True, "authenticated": True, "publicKey": pubkey})
     resp.set_cookie(
         COOKIE_NAME, token, httponly=True, secure=True if _cookie_secure(request) else False,
         samesite="lax", max_age=14 * 24 * 3600, path="/",
@@ -3280,7 +3283,12 @@ async def api_auto_withdraw(request: Request):
 async def ws_endpoint(ws: WebSocket):
     await ws.accept()
     bot.clients.add(ws)
-    wallet = read_session_cookie(ws.cookies.get(COOKIE_NAME))
+    wallet = None
+    try:
+        import auth_store
+        wallet = auth_store.read_session((ws.cookies.get(COOKIE_NAME) or "").strip())
+    except Exception:
+        wallet = None
     if wallet and not valid_pubkey(wallet):
         wallet = None
     try:

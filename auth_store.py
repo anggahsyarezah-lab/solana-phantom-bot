@@ -83,6 +83,22 @@ def get_meta(key: str) -> Optional[str]:
     return row[0] if row else None
 
 
+def delete_meta(key: str) -> None:
+    ensure_schema()
+    if _database_url():
+        with _pg() as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM auth_meta WHERE k = %s", (key,))
+            conn.commit()
+        return
+    conn = _sqlite()
+    try:
+        conn.execute("DELETE FROM auth_meta WHERE k = ?", (key,))
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def set_meta(key: str, value: str) -> None:
     ensure_schema()
     if _database_url():
