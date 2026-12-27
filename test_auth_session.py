@@ -69,6 +69,9 @@ class AuthSessionTest(unittest.TestCase):
         self.assertNotIn("apx_wallet_labels", html)
         ensure = html.split("async function ensureSignedIn()", 1)[1].split("async function signInWithPhantom()", 1)[0]
         self.assertNotIn("signMessage", ensure)
+        start = html.split('$("btnStart").onclick', 1)[1].split('$("btnSummary")', 1)[0]
+        self.assertIn("requireOwnerSignIn", start)
+        self.assertIn("signInWithPhantom", html.split("async function requireOwnerSignIn()", 1)[1].split("$(\"btnStart\")", 1)[0])
 
     def test_csrf_allows_same_origin_and_rejects_cross_site(self) -> None:
         import server

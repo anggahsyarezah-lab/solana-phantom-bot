@@ -999,8 +999,24 @@ $("tgSim").onclick = () => setMode("SIM");
 $("tgPh").onclick = () => setMode("PHANTOM");
 
 // ---------------------------------------------------------------- session controls
-$("btnStart").onclick = async () => { await post("/api/start"); toast("Session started"); poll2(); };
-$("btnPause").onclick = async () => { await post("/api/pause"); toast("Session paused"); poll2(); };
+async function requireOwnerSignIn(){
+  if (!state.phantom.pubkey) await connectPhantom();
+  if (!state.phantom.pubkey){ toast("Hubungkan Phantom pemilik dulu"); return false; }
+  if (!(await signInWithPhantom())) return false;
+  return true;
+}
+$("btnStart").onclick = async () => {
+  if (!(await requireOwnerSignIn())) return;
+  const r = await post("/api/start");
+  toast(r.ok ? "Session started" : ((r.data && r.data.error) || "Start hanya untuk pemilik"));
+  poll2();
+};
+$("btnPause").onclick = async () => {
+  if (!(await requireOwnerSignIn())) return;
+  const r = await post("/api/pause");
+  toast(r.ok ? "Session paused" : ((r.data && r.data.error) || "Pause hanya untuk pemilik"));
+  poll2();
+};
 async function poll2(){ try{ const r = await api("/api/state"); if (r.ok) applyState(r.data); }catch(e){} }
 $("btnSummary").onclick = async () => { if (!(await ensureSignedIn())) { toast("Connect Phantom dulu untuk melihat summary"); return; } openSummary(false); };
 

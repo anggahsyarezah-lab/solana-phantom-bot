@@ -614,9 +614,10 @@ class AutoEngineTest(unittest.TestCase):
         state = server.bot.state(None)
         self.assertNotIn("wallet", state.get("owner") or {})
         self.assertIn("short", state.get("owner") or {})
-        for fn in (server.api_auto_panic, server.api_auto_mode, server.api_auto_withdraw, server.api_auto_config):
+        for fn in (server.api_auto_panic, server.api_auto_mode, server.api_auto_withdraw, server.api_auto_config, server.api_start, server.api_pause):
             src = inspect.getsource(fn)
             self.assertIn("_require_owner", src)
+        self.assertNotIn("auto.running = False", inspect.getsource(server.api_pause))
         withdraw_src = inspect.getsource(server.api_auto_withdraw)
         self.assertIn("owner_wallet()", withdraw_src)
         self.assertIn("destination is fixed", withdraw_src)
@@ -729,6 +730,27 @@ class AutoEngineTest(unittest.TestCase):
             self.assertGreater(server.auto.entry_checks, 0)
             self.assertEqual(server.auto.last_loop_error, "")
             self.assertTrue(mint in server.auto.positions or server.auto.sim_trade_count() > 0)
+
+        asyncio.run(run())
+
+    def test_start_and_pause_require_owner_and_leave_auto_running(self) -> None:
+        import asyncio
+        import server
+
+        class Req:
+            def __init__(self):
+                self.headers = {"sec-fetch-site": "same-origin"}
+                self.cookies = {}
+
+        async def run() -> None:
+            server.auto.running = True
+            server.auto.desired_running = True
+            denied = await server.api_start(Req())
+            self.assertEqual(denied.status_code, 401)
+            denied_pause = await server.api_pause(Req())
+            self.assertEqual(denied_pause.status_code, 401)
+            self.assertTrue(server.auto.running)
+            self.assertTrue(server.auto.desired_running)
 
         asyncio.run(run())
 

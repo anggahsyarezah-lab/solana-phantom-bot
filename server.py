@@ -2272,26 +2272,23 @@ async def api_start(request: Request):
     blocked = _csrf_block(request)
     if blocked:
         return blocked
-    wallet = _require_wallet(request)
-    if not wallet:
-        limited = _check_rate(request, "ctrl", 12, 8)
-        if limited:
-            return limited
-        bot.paper.running = True
-        bot.session_running = True
-        if not bot.session_started:
-            bot.session_started = time.time()
-        bot.event("ctrl", "SIM monitor STARTED")
-        persist_auto()
-        return {"ok": True, "running": True, "mode": "sim"}
+    wallet, err = _require_owner(request)
+    if err:
+        return err
     limited = _check_rate(request, "ctrl", 30, 20)
     if limited:
         return limited
+    bot.paper.running = True
+    bot.session_running = True
+    if not bot.session_started:
+        bot.session_started = time.time()
     sess = bot.wallet(wallet)
     sess.paper.running = True
     sess.session_running = True
+    bot.event("ctrl", "SIM monitor STARTED")
     sess.event("ctrl", "Session STARTED")
-    return {"ok": True, "running": True, "halted_reason": sess.paper.halted_reason}
+    persist_auto()
+    return {"ok": True, "running": True, "mode": "sim", "halted_reason": sess.paper.halted_reason}
 
 
 @app.post("/api/pause")
@@ -2299,24 +2296,22 @@ async def api_pause(request: Request):
     blocked = _csrf_block(request)
     if blocked:
         return blocked
-    wallet = _require_wallet(request)
-    if not wallet:
-        limited = _check_rate(request, "ctrl", 12, 8)
-        if limited:
-            return limited
-        bot.paper.running = False
-        bot.session_running = False
-        bot.event("ctrl", "SIM monitor PAUSED")
-        persist_auto()
-        return {"ok": True, "running": False, "mode": "sim"}
+    wallet, err = _require_owner(request)
+    if err:
+        return err
     limited = _check_rate(request, "ctrl", 30, 20)
     if limited:
         return limited
+    # Pause only the manual SIM monitor. The background auto bot keeps running.
+    bot.paper.running = False
+    bot.session_running = False
     sess = bot.wallet(wallet)
     sess.paper.running = False
     sess.session_running = False
+    bot.event("ctrl", "SIM monitor PAUSED")
     sess.event("ctrl", "Session PAUSED (open SIM positions still managed)")
-    return {"ok": True, "running": False}
+    persist_auto()
+    return {"ok": True, "running": False, "auto_running": bool(auto.running)}
 
 
 @app.post("/api/reset")
