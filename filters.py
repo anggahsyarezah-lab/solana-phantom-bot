@@ -201,11 +201,18 @@ class SevenCheckEngine:
         duplicate = bool(sym_key) and last_seen is not None and (now - last_seen) <= s.duplicate_window_sec
         if sym_key:
             self._symbols[sym_key] = now
-        dq = self._devs[t.creator or "?"]
-        while dq and now - dq[0] > s.dev_window_sec:
-            dq.popleft()
-        dev_prev = len(dq)
-        dq.append(now)
+        creator_key = (t.creator or "").strip()
+        if not creator_key:
+            # Unknown creators must not share one bucket. HTTP fallback launches
+            # arrive without a creator, and treating them as one serial dev
+            # rejected nearly every live token before SIM could enter.
+            dev_prev = 0
+        else:
+            dq = self._devs[creator_key]
+            while dq and now - dq[0] > s.dev_window_sec:
+                dq.popleft()
+            dev_prev = len(dq)
+            dq.append(now)
         return {"sym_key": sym_key, "duplicate": duplicate, "dev_prev": dev_prev}
 
     # ------------------------------------------------------------------

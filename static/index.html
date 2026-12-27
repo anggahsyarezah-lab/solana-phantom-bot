@@ -284,7 +284,7 @@
     <section class="hud" id="walletHud">
       <h3>WALLET</h3>
       <div id="walletIdentity" class="identity">
-        <div class="idrow"><b id="acctName">Phantom Account</b><button id="editAcct" title="Edit nama">✎</button></div>
+        <div class="idrow"><b id="acctName">Phantom</b></div>
         <div class="meta" id="acctAddr">Belum tertaut</div>
         <div class="autorow" style="margin-top:6px">
           <span class="pill sim" id="acctStatus">BELUM TERHUBUNG</span>
@@ -751,32 +751,22 @@ function applyState(d){
 function savedIdentity(){
   try { return JSON.parse(localStorage.getItem("apx_phantom_identity") || "null"); } catch(e){ return null; }
 }
-function rememberIdentity(pubkey, label, sns){
+function rememberIdentity(pubkey, resolved){
   if (!pubkey) return;
-  const labels = JSON.parse(localStorage.getItem("apx_wallet_labels") || "{}");
-  if (label) labels[pubkey] = label;
-  localStorage.setItem("apx_wallet_labels", JSON.stringify(labels));
-  localStorage.setItem("apx_phantom_identity", JSON.stringify({pubkey, label: labels[pubkey] || label || "", sns: sns || "", saved_at: Date.now()}));
+  localStorage.setItem("apx_phantom_identity", JSON.stringify({pubkey, resolved: resolved || "", saved_at: Date.now()}));
 }
-function accountLabel(pubkey, d){
-  const labels = JSON.parse(localStorage.getItem("apx_wallet_labels") || "{}");
-  const owner = (d && d.owner) || {};
-  if (pubkey && labels[pubkey]) return labels[pubkey];
-  if (owner.wallet && pubkey === owner.wallet && owner.label) return owner.label;
+function accountLabel(pubkey){
   const saved = savedIdentity();
-  if (saved && saved.pubkey === pubkey && saved.sns) return saved.sns;
-  if (saved && saved.pubkey === pubkey && saved.label) return saved.label;
-  return "Phantom Account";
+  if (saved && saved.pubkey === pubkey && saved.resolved) return saved.resolved;
+  return pubkey ? ("Phantom • " + short(pubkey)) : "Phantom";
 }
 async function resolveSns(pubkey){
   if (!pubkey) return "";
   try{
     const r = await api("/api/sns/" + encodeURIComponent(pubkey));
-    if (r.ok && r.data && r.data.name){
-      const saved = savedIdentity() || {};
-      rememberIdentity(pubkey, accountLabel(pubkey, state.data), r.data.name);
-      return r.data.name;
-    }
+    const name = (r.ok && r.data && r.data.name) ? String(r.data.name) : "";
+    rememberIdentity(pubkey, name);
+    return name;
   }catch(e){}
   return "";
 }
@@ -799,7 +789,7 @@ function paintWalletIdentity(d){
   const owner = (d && d.owner) || {};
   const pubkey = ph.pubkey || saved.pubkey || "";
   const linked = !!pubkey;
-  const name = linked ? accountLabel(pubkey, d) : (owner.label || (owner.linked ? "Owner Phantom" : "Phantom Account"));
+  const name = linked ? accountLabel(pubkey) : (owner.short ? ("Phantom • " + owner.short) : "Phantom");
   if ($("acctName")) $("acctName").textContent = name;
   if ($("acctAddr")) $("acctAddr").textContent = linked ? short(pubkey) : (owner.short ? ("Owner " + owner.short) : "Belum tertaut");
   if ($("acctStatus")) {
@@ -817,7 +807,7 @@ function paintWalletIdentity(d){
   if ($("portStats")) $("portStats").textContent = "Best " + fmtIdrSigned(stats.best_idr || 0) + " · Worst " + fmtIdrSigned(stats.worst_idr || 0) + " · Avg win " + fmtIdr(stats.avg_win_idr || 0, true) + " · Avg loss " + fmtIdr(stats.avg_loss_idr || 0, true) + " · Streak " + (stats.win_streak || 0);
   if ($("fillStats")) $("fillStats").textContent = "Fill latency " + Math.round(stats.avg_fill_latency_ms || 0) + " ms · slippage " + Number(stats.avg_actual_slippage_pct || 0).toFixed(2) + "%";
   paintSpark(stats.equity_curve_idr || []);
-  if (linked) rememberIdentity(pubkey, name === "Phantom Account" ? "" : name, saved.sns || "");
+  if (linked && ph.pubkey) rememberIdentity(pubkey, (saved.pubkey === pubkey && saved.resolved) || "");
 }
 function renderHud(d){
   paintWalletIdentity(d);
@@ -1124,7 +1114,7 @@ async function connectPhantom(){
     const resp = await provider.connect();
     state.phantom.provider = provider;
     state.phantom.pubkey = (resp && resp.publicKey ? resp.publicKey : provider.publicKey).toString();
-    rememberIdentity(state.phantom.pubkey, "", "");
+    rememberIdentity(state.phantom.pubkey, "");
     resolveSns(state.phantom.pubkey);
     setMode("PHANTOM");
     await refreshAuthState();
@@ -1148,20 +1138,6 @@ if ($("copyAcct")) $("copyAcct").onclick = async () => {
   if (!pk){ toast("Belum ada akun Phantom"); return; }
   try{ await navigator.clipboard.writeText(pk); toast("Alamat Phantom disalin"); }catch(e){ toast(pk); }
 };
-if ($("editAcct")) $("editAcct").onclick = async () => {
-  const saved = savedIdentity() || {};
-  const pk = state.phantom.pubkey || saved.pubkey || "";
-  if (!pk){ toast("Hubungkan Phantom dulu"); return; }
-  const next = prompt("Nama akun Phantom", accountLabel(pk, state.data));
-  if (next == null) return;
-  const label = String(next).trim().slice(0, 32);
-  rememberIdentity(pk, label, saved.sns || "");
-  if (state.signedIn) {
-    const owner = ((state.data || {}).owner || {}).wallet;
-    if (owner && owner === pk) await post("/api/profile/label", { label });
-  }
-  paintWalletIdentity(state.data || {});
-};
 function initPhantom(){
   const provider = getProvider();
   state.phantom.detected = !!provider;
@@ -1172,7 +1148,7 @@ function initPhantom(){
     // silently reconnect if previously trusted
     provider.connect({ onlyIfTrusted: true }).then(async (resp) => {
       state.phantom.pubkey = (resp && resp.publicKey ? resp.publicKey : provider.publicKey).toString();
-      rememberIdentity(state.phantom.pubkey, "", "");
+      rememberIdentity(state.phantom.pubkey, "");
       resolveSns(state.phantom.pubkey).then(() => paintWalletIdentity(state.data || {}));
       refreshWalletBtn();
       await refreshAuthState();

@@ -273,7 +273,7 @@ def dip_reclaim_ready(prices: List[float], row: Dict[str, Any]) -> bool:
 def net_edge_block(row: Dict[str, Any], mcap_sol: float, buy_sol: float, slippage_pct: float, priority_fee_sol: float) -> Optional[str]:
     liquidity = float(row.get("v_sol") or row.get("market_cap_sol") or mcap_sol or 0)
     buy_sol = max(0.005, float(buy_sol or 0.02))
-    if liquidity > 0 and liquidity < max(8.0, buy_sol * 40.0):
+    if liquidity > 0 and liquidity < max(8.0, buy_sol * 12.0):
         return "edge below round-trip cost"
     round_trip_pct = 2.0 + max(0.0, float(slippage_pct)) + (float(priority_fee_sol) / buy_sol) * 100.0
     expected_edge_pct = max(float(row.get("score") or 0) - 70.0, 0.0) * 0.15
@@ -479,6 +479,8 @@ class AutoTrader:
         self.skip_logged: Set[str] = set()
         self.skip_counts: Dict[str, int] = {}
         self.tokens_seen = 0
+        self.entry_checks = 0
+        self.last_entry_reason = ""
         self.last_balance = 0.0
         self.execution_mode = "sim"
         self.ledgers = {"sim": new_ledger("sim"), "live": new_ledger("live")}
@@ -737,6 +739,8 @@ class AutoTrader:
         )
 
     def note_skip(self, mint: str, symbol: str, reason: str) -> None:
+        self.last_entry_reason = reason
+        self.skip_counts[reason] = int(self.skip_counts.get(reason) or 0) + 1
         if mint in self.skip_logged:
             return
         if len(self.skip_logged) > 200:
@@ -753,7 +757,6 @@ class AutoTrader:
             "mcap window": "market cap di luar zona entry",
             "confirming": "masih menunggu konfirmasi",
         }.get(reason, reason)
-        self.skip_counts[reason] = int(self.skip_counts.get(reason) or 0) + 1
         if reason != "confirming":
             self.event("skip", f"Lewati ${symbol}: {plain}")
 
@@ -994,10 +997,18 @@ class AutoTrader:
         if score < float(self.config["min_analyst_score"]):
             return "score below minimum"
         bonding = float(row.get("bonding_pct") or 0)
-        if bonding < float(self.config["min_bonding_pct"]) or bonding > float(self.config["max_bonding_pct"]):
+        max_bond = float(self.config["max_bonding_pct"])
+        max_mcap = float(self.config["max_mcap_sol"])
+        min_bond = float(self.config["min_bonding_pct"])
+        if self.execution_mode == "sim" and self.aggression == "aggressive":
+            max_bond = max(max_bond, 70.0)
+            max_mcap = max(max_mcap, 220.0)
+            min_bond = min(min_bond, 6.0)
+        if bonding < min_bond or bonding > max_bond:
             return "bonding window"
         top10 = row.get("top10_holder_pct")
-        if row.get("holder_warning") or row.get("sniper_risk") or (top10 is not None and float(top10) >= 40.0):
+        sniper_blocks = bool(row.get("sniper_risk")) and self.execution_mode == "live"
+        if row.get("holder_warning") or sniper_blocks or (top10 is not None and float(top10) >= 40.0):
             return "anti-rug flag"
         if row.get("dev_sold"):
             return "dev sold early"
@@ -1030,12 +1041,16 @@ class AutoTrader:
                 return "weak traction"
             if unique < 4 and float(row.get("buyer_growth") or 0) <= 0:
                 return "buyers not growing"
-        edge_block = net_edge_block(row, mcap_sol, float(self.config.get("buy_amount_sol") or 0.02),
+        buy_for_edge = float(self.config.get("buy_amount_sol") or 0.02)
+        liquidity = float(row.get("v_sol") or mcap_sol or 0)
+        if liquidity > 0:
+            buy_for_edge = min(buy_for_edge, max(0.01, liquidity * 0.025))
+        edge_block = net_edge_block(row, mcap_sol, buy_for_edge,
                                     float(self.config.get("slippage_pct") or 4.0),
                                     float(self.config.get("priority_fee_sol") or 0.0001))
         if edge_block:
             return edge_block
-        if mcap_sol < float(self.config["min_mcap_sol"]) or mcap_sol > float(self.config["max_mcap_sol"]):
+        if mcap_sol < float(self.config["min_mcap_sol"]) or mcap_sol > max_mcap:
             return "mcap window"
         item = self.watch.get(mint)
         if not item or now - item["first"] < float(self.config["confirm_sec"]):
@@ -1049,7 +1064,11 @@ class AutoTrader:
             return None
         if self.aggression == "aggressive" and len(prices) < 3:
             return "confirming ticks"
-        if len(prices) >= 3 and not (prices[-1] > prices[-2] > prices[-3]):
+        if self.execution_mode == "sim" and self.aggression == "aggressive":
+            window = prices[-4:] if len(prices) >= 4 else prices
+            if prices[-1] < prices[-2] or prices[-1] <= min(window):
+                return "fakeout"
+        elif len(prices) >= 3 and not (prices[-1] > prices[-2] > prices[-3]):
             return "fakeout"
         if len(prices) < 2 or prices[-1] <= prices[0]:
             return "no momentum"

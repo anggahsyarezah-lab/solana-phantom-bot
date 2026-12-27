@@ -756,7 +756,7 @@ class Bot:
             "owner": {
                 "linked": bool(owner_wallet()),
                 "short": _short_wallet(owner_wallet()),
-                "label": auto.owner_label or "",
+                "label": "",
                 "wallet": owner_wallet() or "",
             },
             "filters": filters.s.to_dict(),
@@ -825,6 +825,15 @@ def _closed_trades_public() -> List[Dict[str, Any]]:
         if len(out) >= 8:
             break
     return out
+
+
+def _top_reject_reason() -> str:
+    reasons = dict(bot.filters.reasons)
+    for reason, count in auto.skip_counts.items():
+        reasons[reason] = int(reasons.get(reason) or 0) + int(count)
+    if not reasons:
+        return ""
+    return max(reasons.items(), key=lambda kv: kv[1])[0]
 
 
 def _short_wallet(pubkey: str) -> str:
@@ -1093,9 +1102,8 @@ async def live_feed_loop() -> None:
                 bot.feed_detail = "PumpPortal websocket connected (real pump.fun launches)"
                 backoff = 20.0
                 feed_failures = 0
-                trade_denied = not PUMPPORTAL_API_KEY
-                bot.trade_stream = ("RPC polling of bonding curves" if trade_denied
-                                    else "PumpPortal token trades + RPC polling")
+                trade_denied = False
+                bot.trade_stream = "PumpPortal token trades + RPC polling"
                 bot.event("feed", "Connected to LIVE PUMP.FUN STREAM (PumpPortal)")
                 log.info("PumpPortal connected: %s", str(first)[:120])
                 subscribed: Set[str] = set()
@@ -1661,8 +1669,12 @@ async def auto_engine_loop() -> None:
                     row["price_hist"] = [p[1] for p in (info.get("hist") or [])[-8:]]
                     auto.tokens_seen += 1
                     price = float(info.get("price_sol") or 0)
-                    mcap = float(info.get("mcap_sol") or 0)
+                    mcap = float(info.get("mcap_sol") or row.get("market_cap_sol") or 0)
+                    if price <= 0 and mcap > 0:
+                        price = mcap / PUMP_TOTAL_SUPPLY
+                        info["price_sol"] = price
                     if row.get("verdict") == "PASSED" and price > 0:
+                        auto.entry_checks += 1
                         auto.note_candidate(mint, row, price, mcap)
                         reason = auto.entry_ready(mint, row, price, mcap)
                         if reason is None:
@@ -1675,6 +1687,9 @@ async def auto_engine_loop() -> None:
             amount = auto.conviction_size(float(auto.config["buy_amount_sol"]), row)
             if amount > float(auto.config["buy_amount_ceiling_sol"]):
                 amount = float(auto.config["buy_amount_ceiling_sol"])
+            liquidity = float(row.get("v_sol") or mcap or 0)
+            if liquidity > 0:
+                amount = min(amount, max(0.01, liquidity * 0.025))
             if amount < 0.005:
                 continue
             safety = token_safety_block(mint, row)
@@ -2017,6 +2032,14 @@ async def api_health():
         "desired_running": bool(auto.desired_running),
         "execution_mode": auto.execution_mode,
         "sim_trades": int(auto.sim_trade_count()),
+        "analyzed_count": int(bot.filters.scanned),
+        "rejected_count": int(bot.filters.rejected),
+        "rugs_blocked": int(bot.filters.rugs_blocked),
+        "open_positions": len(auto.positions),
+        "top_reject_reason": _top_reject_reason(),
+        "passed_now": sum(1 for info in bot.tokens.values() if (info.get("row") or {}).get("verdict") == "PASSED"),
+        "entry_checks": int(getattr(auto, "entry_checks", 0) or 0),
+        "last_skip_reason": str(getattr(auto, "last_entry_reason", "") or ""),
         "sim_balance_idr": round(sol_to_idr(_sim_equity_sol(), bot.sol_usd, bot.usd_idr), 0),
         "sim_currency": "IDR",
         "persist_ok": bool(PERSIST_OK),
@@ -2032,30 +2055,66 @@ async def healthz():
 SNS_CACHE: Dict[str, Dict[str, Any]] = {}
 
 
+def _clean_public_name(raw: Any) -> str:
+    name = str(raw or "").strip()
+    if not name or len(name) > 48:
+        return ""
+    if not re.fullmatch(r"@?[A-Za-z0-9][A-Za-z0-9._-]{0,46}", name):
+        return ""
+    if "..." in name:
+        return ""
+    return name
+
+
 def lookup_sns_name(pubkey: str) -> str:
+    return lookup_wallet_identity(pubkey).get("name") or ""
+
+
+def lookup_wallet_identity(pubkey: str) -> Dict[str, str]:
     cached = SNS_CACHE.get(pubkey)
-    if cached and time.time() - float(cached.get("t") or 0) < 3600:
-        return str(cached.get("name") or "")
+    if cached and time.time() - float(cached.get("t") or 0) < 300:
+        return {"name": str(cached.get("name") or ""), "source": str(cached.get("source") or "")}
     name = ""
+    source = ""
     for url in (
         f"https://sns-sdk-proxy.bonfida.workers.dev/favorite-domain/{pubkey}",
         f"https://sns-api.bonfida.com/v2/user/fav-domain/{pubkey}",
     ):
         try:
             data = _http(url, None, 4.0)
+            raw = ""
             if isinstance(data, dict):
                 raw = data.get("result") or data.get("domain") or data.get("favorite") or ""
                 if isinstance(raw, dict):
                     raw = raw.get("domain") or raw.get("name") or ""
-                name = str(raw or "").strip()
-                if name and not name.endswith(".sol"):
-                    name += ".sol"
-                if name:
-                    break
+            candidate = _clean_public_name(raw)
+            if candidate:
+                name = candidate if candidate.endswith(".sol") else candidate + ".sol"
+                source = "sns"
+                break
         except Exception:
             continue
-    SNS_CACHE[pubkey] = {"t": time.time(), "name": name}
-    return name
+    if not name:
+        try:
+            data = _http(f"https://alldomains.id/api/main-domain/{pubkey}", None, 4.0)
+            candidate = _clean_public_name((data or {}).get("mainDomain") if isinstance(data, dict) else "")
+            if candidate:
+                name = candidate
+                source = "alldomains"
+        except Exception:
+            pass
+    if not name:
+        try:
+            data = _http(f"https://api.web3.bio/profile/solana/{pubkey}", None, 4.0)
+            if isinstance(data, dict):
+                candidate = _clean_public_name(data.get("displayName") or data.get("identity") or "")
+                if candidate and candidate != pubkey and not candidate.startswith(pubkey[:4]):
+                    name = candidate
+                    source = "profile"
+        except Exception:
+            pass
+    SNS_CACHE[pubkey] = {"t": time.time(), "name": name, "source": source}
+    return {"name": name, "source": source}
 
 
 @app.get("/api/sns/{pubkey}")
@@ -2065,25 +2124,8 @@ async def api_sns(pubkey: str, request: Request):
         return limited
     if not valid_pubkey(pubkey):
         return JSONResponse({"ok": False, "error": "invalid public key"}, status_code=400)
-    name = await asyncio.to_thread(lookup_sns_name, pubkey)
-    return {"ok": True, "name": name, "short": _short_wallet(pubkey)}
-
-
-@app.post("/api/profile/label")
-async def api_profile_label(request: Request):
-    wallet, err = _require_owner(request)
-    if err:
-        return err
-    limited = _check_rate(request, "auto", 10, 6)
-    if limited:
-        return limited
-    if not _csrf_ok(request):
-        return JSONResponse({"ok": False, "error": "cross-site request blocked"}, status_code=403)
-    body = await _json_body(request)
-    label = re.sub(r"[<>]", "", str(body.get("label") or "")).strip()[:32]
-    auto.owner_label = label
-    persist_auto()
-    return {"ok": True, "label": auto.owner_label}
+    ident = await asyncio.to_thread(lookup_wallet_identity, pubkey)
+    return {"ok": True, "name": ident.get("name") or "", "source": ident.get("source") or "", "short": _short_wallet(pubkey)}
 
 
 @app.get("/api/auth/me")

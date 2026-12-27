@@ -382,6 +382,50 @@ class AutoEngineTest(unittest.TestCase):
         throttled = bot.conviction_size(0.02, {"score": 94, "unique_buyers": 6})
         self.assertLess(throttled, big)
 
+    def test_unknown_creator_is_not_serial_dev(self) -> None:
+        from filters import SevenCheckEngine, TokenInfo
+        eng = SevenCheckEngine()
+        reasons = []
+        for i in range(5):
+            tok = TokenInfo(mint=f"MintUnknown{i}", name=f"Tok{i}", symbol=f"TK{i}", creator="",
+                            v_sol=32.0, market_cap_sol=32.0)
+            ctx = eng.register(tok)
+            verdict = eng.evaluate(tok, ctx, bonding_pct=20.0, goplus={"status": "ok", "risky": False, "flags": []})
+            reasons.append(verdict.get("reason"))
+        self.assertFalse(any(r == "serial dev" for r in reasons))
+
+    def test_large_sim_bankroll_does_not_fail_edge_on_fresh_curve(self) -> None:
+        bot = AutoTrader()
+        bot.execution_mode = "sim"
+        bot.aggression = "aggressive"
+        bot.config["min_analyst_score"] = 70
+        bot.config["confirm_sec"] = 0
+        bot.config["buy_amount_sol"] = 8.0
+        mint = "MintEdgeCurve111111111111111111111"
+        row = {"verdict": "PASSED", "score": 90, "bonding_pct": 18, "creator": "Dev",
+               "v_sol": 32.0, "price_hist": [1.0, 1.02, 1.04]}
+        bot.note_candidate(mint, row, 1.0, 32)
+        bot.watch[mint]["first"] = time.time() - 10
+        bot.note_candidate(mint, row, 1.02, 33)
+        bot.note_candidate(mint, row, 1.04, 34)
+        self.assertIsNone(bot.entry_ready(mint, row, 1.04, 34))
+
+    def test_aggressive_sim_allows_runner_mcap_and_bonding(self) -> None:
+        bot = AutoTrader()
+        bot.execution_mode = "sim"
+        bot.aggression = "aggressive"
+        bot.config["min_analyst_score"] = 70
+        bot.config["confirm_sec"] = 0
+        bot.config["max_bonding_pct"] = 55
+        bot.config["max_mcap_sol"] = 80
+        mint = "MintRunnerMcap111111111111111111111"
+        row = {"verdict": "PASSED", "score": 90, "bonding_pct": 62, "creator": "Dev", "price_hist": [1.0, 1.02, 1.05]}
+        bot.note_candidate(mint, row, 1.0, 100)
+        bot.watch[mint]["first"] = time.time() - 10
+        bot.note_candidate(mint, row, 1.03, 102)
+        bot.note_candidate(mint, row, 1.05, 104)
+        self.assertIsNone(bot.entry_ready(mint, row, 1.05, 104))
+
     def test_stop_exit_starts_mint_cooldown(self) -> None:
         bot = AutoTrader()
         mint = "MintCool111111111111111111111111111"
@@ -530,6 +574,7 @@ class AutoEngineTest(unittest.TestCase):
         self.assertEqual(bot.entry_ready("MintWash", row, 1.0, 30), "few buyers")
         self.assertEqual(net_edge_block({"v_sol": 3, "score": 90}, 3, 0.02, 4.0, 0.0001), "edge below round-trip cost")
         self.assertIsNone(net_edge_block({"v_sol": 30, "score": 90}, 40, 0.02, 4.0, 0.0001))
+        self.assertIsNone(net_edge_block({"v_sol": 30, "score": 90}, 32, 0.75, 4.0, 0.0001))
 
     def test_sim_bankroll_is_83_juta_and_migrates_once(self) -> None:
         from auto_trader import SIM_START_IDR, idr_to_sol, sim_start_sol, sol_to_idr
