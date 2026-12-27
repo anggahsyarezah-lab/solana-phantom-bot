@@ -609,12 +609,91 @@ class AutoEngineTest(unittest.TestCase):
         self.assertIn("preflight", data)
         self.assertIn("execution_mode", data)
         self.assertIn("feed_ok", data["preflight"])
+        self.assertIn("loop_ticks", data)
+        self.assertIn("last_loop_error", data)
         for fn in (server.api_auto_panic, server.api_auto_mode, server.api_auto_withdraw, server.api_auto_config):
             src = inspect.getsource(fn)
             self.assertIn("_require_owner", src)
         withdraw_src = inspect.getsource(server.api_auto_withdraw)
         self.assertIn("owner_wallet()", withdraw_src)
         self.assertIn("destination is fixed", withdraw_src)
+
+    def test_short_history_does_not_block_watch_ticks(self) -> None:
+        bot = AutoTrader()
+        bot.execution_mode = "sim"
+        bot.aggression = "aggressive"
+        bot.config["min_analyst_score"] = 70
+        bot.config["confirm_sec"] = 0
+        mint = "MintShortHist111111111111111111111"
+        row = {
+            "verdict": "PASSED", "score": 90, "bonding_pct": 22, "creator": "Dev",
+            "symbol": "TICK", "price_hist": [1.0, 1.01],
+        }
+        bot.note_candidate(mint, row, 1.00, 40)
+        bot.watch[mint]["first"] = time.time() - 10
+        bot.note_candidate(mint, row, 1.00, 40)
+        bot.note_candidate(mint, row, 1.01, 40.4)
+        self.assertIsNone(bot.entry_ready(mint, row, 1.01, 40.4))
+
+    def test_auto_loop_enters_passed_sim_token(self) -> None:
+        import asyncio
+        import server
+        from filters import TokenInfo
+
+        async def run() -> None:
+            mint = "MintLoopEntry111111111111111111111"
+            server.auto.execution_mode = "sim"
+            server.auto.aggression = "aggressive"
+            server.auto.running = True
+            server.auto.desired_running = True
+            server.auto.positions.clear()
+            server.auto.watch.clear()
+            server.auto.traded.clear()
+            server.auto.loop_ticks = 0
+            server.auto.entry_checks = 0
+            server.auto.last_loop_error = ""
+            server.auto.sim_balance = 20.0
+            server.auto.config["confirm_sec"] = 0
+            server.auto.config["min_analyst_score"] = 70
+            server.bot.feed_source = server.FEED_LIVE
+            server.bot.feed_live = True
+            tok = TokenInfo(
+                mint=mint, name="Loop", symbol="LOOP", creator="GoodDevLoop",
+                v_sol=32.0, market_cap_sol=36.0, bonding_curve_key="CurveLoop",
+            )
+            async with server.bot.lock:
+                server.bot.handle_new_token(tok, server.FEED_LIVE)
+                info = server.bot.tokens[mint]
+                info["row"]["verdict"] = "PASSED"
+                info["row"]["score"] = 92
+                info["row"]["bonding_pct"] = 22
+                info["bonding_pct"] = 22
+                info["price_sol"] = 36.0 / 1_000_000_000
+                info["mcap_sol"] = 36.0
+                info["hist"] = [[time.time(), 36.0], [time.time(), 36.4]]
+                info["goplus"] = {"status": "ok", "risky": False, "flags": []}
+            with mock.patch.object(server, "persist_auto", lambda: None):
+                task = asyncio.create_task(server.auto_engine_loop())
+                try:
+                    deadline = time.time() + 12
+                    while time.time() < deadline:
+                        if server.auto.loop_ticks > 0 and server.auto.entry_checks > 0 and (
+                            mint in server.auto.positions or server.auto.sim_trade_count() > 0
+                        ):
+                            break
+                        await asyncio.sleep(0.4)
+                finally:
+                    task.cancel()
+                    try:
+                        await task
+                    except asyncio.CancelledError:
+                        pass
+            self.assertGreater(server.auto.loop_ticks, 0)
+            self.assertGreater(server.auto.entry_checks, 0)
+            self.assertEqual(server.auto.last_loop_error, "")
+            self.assertTrue(mint in server.auto.positions or server.auto.sim_trade_count() > 0)
+
+        asyncio.run(run())
 
     def test_stop_clears_desired_running(self) -> None:
         bot = AutoTrader()

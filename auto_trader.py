@@ -481,6 +481,9 @@ class AutoTrader:
         self.tokens_seen = 0
         self.entry_checks = 0
         self.last_entry_reason = ""
+        self.loop_ticks = 0
+        self.last_loop_error = ""
+        self.last_buy_block = ""
         self.last_balance = 0.0
         self.execution_mode = "sim"
         self.ledgers = {"sim": new_ledger("sim"), "live": new_ledger("live")}
@@ -1055,20 +1058,30 @@ class AutoTrader:
         item = self.watch.get(mint)
         if not item or now - item["first"] < float(self.config["confirm_sec"]):
             return "confirming"
-        prices = item.get("prices") or [price]
+        watch_prices = [float(x) for x in (item.get("prices") or []) if float(x) > 0]
         hist = [float(x) for x in (row.get("price_hist") or []) if float(x) > 0]
-        if (len(prices) < 2 or prices[-1] <= prices[0]) and len(hist) >= 2 and hist[-1] > hist[0]:
-            prices = hist[-8:]
+        # A short chart history must not replace a longer watch series.
+        # Live pump.fun tokens often have only two RPC points; swapping those in
+        # made every aggressive entry fail "confirming ticks" forever.
+        if len(hist) > len(watch_prices):
+            prices = hist[-12:]
+        else:
+            prices = watch_prices or ([price] if price > 0 else [])
         reclaim = dip_reclaim_ready(prices if len(prices) >= 5 else hist, row)
         if reclaim:
             return None
+        sim_aggressive = self.execution_mode == "sim" and self.aggression == "aggressive"
+        if sim_aggressive:
+            if len(prices) < 2:
+                return "confirming ticks"
+            if prices[-1] < prices[-2]:
+                return "fakeout"
+            if prices[-1] < prices[0]:
+                return "no momentum"
+            return None
         if self.aggression == "aggressive" and len(prices) < 3:
             return "confirming ticks"
-        if self.execution_mode == "sim" and self.aggression == "aggressive":
-            window = prices[-4:] if len(prices) >= 4 else prices
-            if prices[-1] < prices[-2] or prices[-1] <= min(window):
-                return "fakeout"
-        elif len(prices) >= 3 and not (prices[-1] > prices[-2] > prices[-3]):
+        if len(prices) >= 3 and not (prices[-1] > prices[-2] > prices[-3]):
             return "fakeout"
         if len(prices) < 2 or prices[-1] <= prices[0]:
             return "no momentum"

@@ -352,6 +352,7 @@ class Bot:
         self.feed_source = FEED_RECONNECT
         self.feed_live = False
         self.last_live_msg = 0.0
+        self.last_new_token = 0.0
         self.feed_detail = "starting"
         self.trade_stream = "off"
         self.sol_usd = SOL_PRICE_FALLBACK
@@ -506,6 +507,7 @@ class Bot:
         self.tokens[t.mint] = info
         self._push_hist(info, now)
         self.order.appendleft(t.mint)
+        self.last_new_token = now
         if len(self.tokens) > 1500:
             for k in list(self.tokens.keys())[:500]:
                 if k not in self.held_mints() and k != self.active_mint:
@@ -1039,7 +1041,8 @@ def parse_new_token(d: Dict[str, Any]) -> Optional[TokenInfo]:
 async def live_http_fallback_loop() -> None:
     while True:
         await asyncio.sleep(8.0)
-        if FORCE_SIM or bot.feed_live:
+        intake_stale = (time.time() - float(bot.last_new_token or 0)) > 45.0
+        if FORCE_SIM or (bot.feed_live and not intake_stale):
             continue
         try:
             data = await asyncio.to_thread(
@@ -1076,9 +1079,10 @@ async def live_http_fallback_loop() -> None:
                     bot.handle_price(mint, price)
                 added += 1
         if added or pairs:
-            bot.feed_source = FEED_LIVE
-            bot.feed_detail = "HTTP fallback: DexScreener pump.fun pairs"
-            bot.feed_live = True
+            if not bot.live_connected:
+                bot.feed_source = FEED_LIVE
+                bot.feed_detail = "HTTP fallback: DexScreener pump.fun pairs"
+                bot.feed_live = True
             bot.last_live_msg = time.time()
 
 
@@ -1194,6 +1198,17 @@ async def rpc_poll_loop() -> None:
                     curve = bot.tokens.get(m, {}).get("bonding_curve_key")
                     if curve:
                         bot.watch[m] = {"curve": curve, "until": now + 3600, "kind": "pos"}
+            for mint, info in bot.tokens.items():
+                if ((info.get("row") or {}).get("verdict") != "PASSED"):
+                    continue
+                curve = info.get("bonding_curve_key")
+                if not curve:
+                    continue
+                watched = bot.watch.get(mint)
+                if watched is None:
+                    bot.watch[mint] = {"curve": curve, "until": now + 900, "kind": "scan"}
+                else:
+                    watched["until"] = max(float(watched.get("until") or 0), now + 180)
             if bot.active_mint and bot.active_mint in bot.tokens and bot.active_mint not in bot.watch:
                 curve = bot.tokens[bot.active_mint].get("bonding_curve_key")
                 if curve:
@@ -1602,6 +1617,7 @@ async def reconcile_auto_positions() -> None:
 async def auto_engine_loop() -> None:
     while True:
         await asyncio.sleep(2.0)
+        auto.loop_ticks = int(getattr(auto, "loop_ticks", 0) or 0) + 1
         try:
             auto.roll_day()
             auto.last_heartbeat = time.time()
@@ -1639,13 +1655,18 @@ async def auto_engine_loop() -> None:
             if auto.execution_mode == "live" and auto.running and secrets_ready():
                 await maybe_skim_profit(sol)
             if not auto.running:
+                auto.last_entry_reason = "auto bot is paused"
                 continue
             if bot.feed_source != FEED_LIVE or not bot.feed_live:
+                auto.last_entry_reason = "feed not live"
                 continue
             if auto.execution_mode == "live" and not secrets_ready():
+                auto.last_entry_reason = "burner secrets are not configured"
                 continue
             block = auto.buy_block(sol)
+            auto.last_buy_block = block or ""
             if block:
+                auto.last_entry_reason = block
                 continue
             # Confirmation / momentum scan over current PASSED tokens.
             candidates = []
@@ -1734,8 +1755,10 @@ async def auto_engine_loop() -> None:
                 except Exception:
                     pass
             persist_auto()
+            auto.last_loop_error = ""
         except Exception as e:
             auto.last_error = type(e).__name__
+            auto.last_loop_error = type(e).__name__
             log.debug("auto engine error %s", type(e).__name__)
 
 
@@ -2040,6 +2063,9 @@ async def api_health():
         "passed_now": sum(1 for info in bot.tokens.values() if (info.get("row") or {}).get("verdict") == "PASSED"),
         "entry_checks": int(getattr(auto, "entry_checks", 0) or 0),
         "last_skip_reason": str(getattr(auto, "last_entry_reason", "") or ""),
+        "loop_ticks": int(getattr(auto, "loop_ticks", 0) or 0),
+        "last_loop_error": str(getattr(auto, "last_loop_error", "") or ""),
+        "last_buy_block": str(getattr(auto, "last_buy_block", "") or ""),
         "sim_balance_idr": round(sol_to_idr(_sim_equity_sol(), bot.sol_usd, bot.usd_idr), 0),
         "sim_currency": "IDR",
         "persist_ok": bool(PERSIST_OK),
