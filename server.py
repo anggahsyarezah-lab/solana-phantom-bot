@@ -64,6 +64,7 @@ from live import (
     holder_concentration,
     lookup_price,
     parse_token_accounts,
+    owner_token_accounts,
     sniper_heuristic,
     utc_day,
 )
@@ -752,6 +753,9 @@ class Bot:
                 "sim_equity_idr": round(sol_to_idr(_sim_equity_sol(), self.sol_usd, self.usd_idr), 0),
                 "sim_realized_idr": round(sol_to_idr(_sim_realized_sol(), self.sol_usd, self.usd_idr), 0),
                 "sim_trades": int(auto.sim_trade_count()),
+                "analyzed_count": int(self.filters.scanned),
+                "rejected_count": int(self.filters.rejected),
+                "rugs_blocked": int(self.filters.rugs_blocked),
                 "open_positions": len(auto.positions),
                 "positions": [{
                     "symbol": p.get("symbol"), "entry_sol": p.get("entry_sol"),
@@ -875,15 +879,22 @@ def token_safety_block(mint: str, row: Optional[Dict[str, Any]] = None) -> Optio
     gp = info.get("goplus") or {}
     row = row or info.get("row") or {}
     flags = [str(x).lower() for x in (gp.get("flags") or [])]
-    if gp.get("status") == "ok" and gp.get("risky"):
-        return "token safety gate"
-    if any("mint authority" in f or "freeze authority" in f or "non-transferable" in f or "transfer hook" in f for f in flags):
-        return "token safety gate"
+    # Only a positive confirmation blocks. Missing index, timeout, or RPC 429 must not reject SIM entries.
+    if gp.get("status") == "ok" and any("freeze authority" in f for f in flags):
+        return "token safety gate: freeze_auth"
+    if gp.get("status") == "ok" and any("mint authority" in f for f in flags):
+        return "token safety gate: mint_auth"
+    if gp.get("status") == "ok" and any("non-transferable" in f or "transfer hook" in f for f in flags):
+        return "token safety gate: transfer_hook"
+    holders = info.get("holders") or {}
+    if holders.get("status") == "error" and auto.execution_mode == "live":
+        err = str(holders.get("error") or "rpc_error")
+        return "token safety gate: " + ("rpc_429" if "429" in err else "rpc_error")
     top10 = row.get("top10_holder_pct")
-    if top10 is not None and float(top10) >= 40.0:
-        return "holder concentration"
-    if row.get("holder_warning") or row.get("sniper_risk"):
-        return "token safety gate"
+    if top10 is not None and float(top10) >= 40.0 and holders.get("status") == "ok":
+        return "token safety gate: holder_concentration"
+    if auto.execution_mode == "live" and row.get("sniper_risk"):
+        return "token safety gate: sniper"
     return None
 
 
@@ -1008,16 +1019,33 @@ async def holder_worker() -> None:
     async def run_one(mint: str) -> None:
         async with sem:
             info = bot.tokens.get(mint) or {}
-            exclude = [info.get("bonding_curve_key") or "", info.get("ti").creator if info.get("ti") else ""]
+            curve = info.get("bonding_curve_key") or ""
+            creator = info.get("ti").creator if info.get("ti") else ""
+
+            def _holder_rpc(method: str, params: list) -> Any:
+                last_err: Exception = RuntimeError("rpc failed")
+                for url in [SOLANA_RPC_URL] + SOLANA_RPC_FALLBACKS:
+                    try:
+                        res = _http_json(url, {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}, 8.0)
+                        if isinstance(res, dict) and "error" in res:
+                            raise RuntimeError(str(res.get("error"))[:160])
+                        return (res or {}).get("result")
+                    except Exception as e:
+                        last_err = e
+                        continue
+                raise last_err
+
             try:
-                res = await asyncio.to_thread(
-                    holder_concentration,
-                    lambda method, params: _http_json(SOLANA_RPC_URL, {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}, 8.0).get("result"),
-                    mint,
-                    exclude,
-                )
-            except Exception:
-                res = {"status": "error", "top10_pct": None, "top10_warning": False}
+                exclude = [curve, creator]
+                # Largest-account rows are token accounts. The bonding curve PDA itself is not in that list.
+                for owner in (curve, creator):
+                    exclude.extend(await asyncio.to_thread(owner_token_accounts, _holder_rpc, owner, mint))
+                res = await asyncio.to_thread(holder_concentration, _holder_rpc, mint, exclude)
+            except Exception as e:
+                err = type(e).__name__
+                if "429" in str(e):
+                    err = "rpc_429"
+                res = {"status": "error", "top10_pct": None, "top10_warning": False, "error": err}
         async with bot.lock:
             cur = bot.tokens.get(mint)
             if cur is not None:
@@ -1646,7 +1674,9 @@ async def auto_engine_loop() -> None:
             auto.last_heartbeat = time.time()
             if auto.execution_mode == "live" and int(auto.last_heartbeat) % 30 < 2:
                 await reconcile_auto_positions()
-            persist_auto()
+            if time.time() - float(getattr(auto, "last_persist_at", 0) or 0) >= 8.0:
+                await asyncio.to_thread(persist_auto)
+                auto.last_persist_at = time.time()
             # Always manage exits, even when buys are paused.
             for mint, pos in list(auto.positions.items()):
                 info = bot.tokens.get(mint)
@@ -1739,6 +1769,7 @@ async def auto_engine_loop() -> None:
             if liquidity > 0:
                 amount = min(amount, max(0.01, liquidity / 12.0))
             if amount < 0.005:
+                auto.note_skip(mint, str(row.get("symbol") or "?"), "buy size below minimum")
                 continue
             safety = token_safety_block(mint, row)
             if safety:

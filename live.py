@@ -193,6 +193,22 @@ def lookup_price(mint: str, sol_usd: float, local: Optional[Dict[str, Any]] = No
     return info
 
 
+def owner_token_accounts(rpc: Callable[..., Any], owner: str, mint: str) -> List[str]:
+    """Token-account addresses owned by a wallet or PDA. Largest-account rows use these, not the owner."""
+    if not owner or not mint:
+        return []
+    try:
+        res = rpc("getTokenAccountsByOwner", [owner, {"mint": mint}, {"encoding": "jsonParsed", "commitment": "confirmed"}])
+    except Exception:
+        return []
+    out = []
+    for item in (res or {}).get("value") or []:
+        pubkey = str(item.get("pubkey") or "")
+        if pubkey:
+            out.append(pubkey)
+    return out
+
+
 def holder_concentration(rpc: Callable[..., Any], mint: str, exclude: Optional[Iterable[str]] = None) -> Dict[str, Any]:
     now = time.time()
     cached = _HOLDER_CACHE.get(mint)

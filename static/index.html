@@ -728,10 +728,11 @@ function applyState(d){
   $("sessTimer").textContent = "SESSION " + pad(Math.floor(el/3600)) + ":" + pad(Math.floor(el%3600/60)) + ":" + pad(el%60);
 
   const s = d.stats||{};
-  $("stAnalyzed").textContent = s.analyzed||0;
-  $("stRejected").textContent = s.rejected||0;
-  $("stRugs").textContent = s.rugs_blocked||0;
-  $("stTrades").textContent = autoOn ? (((d.auto||{}).sim_trades) || 0) : (s.trades||0);
+  const ledger = d.auto || {};
+  $("stAnalyzed").textContent = autoOn ? (ledger.analyzed_count ?? s.analyzed ?? 0) : (s.analyzed||0);
+  $("stRejected").textContent = autoOn ? (ledger.rejected_count ?? s.rejected ?? 0) : (s.rejected||0);
+  $("stRugs").textContent = autoOn ? (ledger.rugs_blocked ?? s.rugs_blocked ?? 0) : (s.rugs_blocked||0);
+  $("stTrades").textContent = autoOn ? (ledger.sim_trades || 0) : (s.trades||0);
   paintAutoBtn(!!((d.auto||{}).running), d.feed_source === "RECONNECTING");
   paintModeBanner(((d.auto||{}).execution_mode) || "sim");
   paintPreflight(((d.auto||{}).preflight) || null, d);

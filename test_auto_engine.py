@@ -450,7 +450,7 @@ class AutoEngineTest(unittest.TestCase):
         bot.config["min_analyst_score"] = 70
         row = {"verdict": "PASSED", "score": 90, "bonding_pct": 20, "creator": "Dev",
                "goplus": {"status": "ok", "risky": True, "flags": ["freeze authority active"]}}
-        self.assertEqual(bot.entry_ready("MintSafe", row, 1.0, 30), "token safety gate")
+        self.assertEqual(bot.entry_ready("MintSafe", row, 1.0, 30), "token safety gate: freeze_auth")
 
     def test_fill_telemetry_averages(self) -> None:
         bot = AutoTrader()
@@ -654,7 +654,10 @@ class AutoEngineTest(unittest.TestCase):
         block = html.split("function applyState(d){", 1)[1].split("function savedIdentity", 1)[0]
         self.assertIn("sim_trades", block)
         self.assertIn("positions", block)
-        self.assertIn("autoOn ? (((d.auto||{}).sim_trades) || 0)", block)
+        self.assertIn("ledger.sim_trades", block)
+        self.assertIn("ledger.analyzed_count", block)
+        self.assertIn("ledger.rejected_count", block)
+        self.assertIn("ledger.rugs_blocked", block)
 
     def test_short_history_does_not_block_watch_ticks(self) -> None:
         bot = AutoTrader()
@@ -715,9 +718,17 @@ class AutoEngineTest(unittest.TestCase):
                 try:
                     deadline = time.time() + 12
                     while time.time() < deadline:
-                        if server.auto.loop_ticks > 0 and server.auto.entry_checks > 0 and (
-                            mint in server.auto.positions or server.auto.sim_trade_count() > 0
-                        ):
+                        if mint in server.auto.positions:
+                            break
+                        await asyncio.sleep(0.4)
+                    self.assertIn(mint, server.auto.positions)
+                    entry = float(server.auto.positions[mint]["entry_price"])
+                    async with server.bot.lock:
+                        server.bot.tokens[mint]["price_sol"] = entry * 0.80
+                    deadline = time.time() + 8
+                    while time.time() < deadline:
+                        sold = any(h.get("side") == "sell" and h.get("mint") == mint for h in server.auto.history)
+                        if mint not in server.auto.positions and sold:
                             break
                         await asyncio.sleep(0.4)
                 finally:
@@ -729,7 +740,11 @@ class AutoEngineTest(unittest.TestCase):
             self.assertGreater(server.auto.loop_ticks, 0)
             self.assertGreater(server.auto.entry_checks, 0)
             self.assertEqual(server.auto.last_loop_error, "")
-            self.assertTrue(mint in server.auto.positions or server.auto.sim_trade_count() > 0)
+            self.assertNotIn(mint, server.auto.positions)
+            self.assertGreaterEqual(server.auto.sim_trade_count(), 1)
+            sells = [h for h in server.auto.history if h.get("side") == "sell" and h.get("mint") == mint]
+            self.assertTrue(sells)
+            self.assertLess(float(sells[-1].get("pnl_sol") or 0), 0)
 
         asyncio.run(run())
 
@@ -753,6 +768,47 @@ class AutoEngineTest(unittest.TestCase):
             self.assertTrue(server.auto.desired_running)
 
         asyncio.run(run())
+
+    def test_holder_concentration_excludes_bonding_curve_token_account(self) -> None:
+        from live import holder_concentration, owner_token_accounts
+
+        curve_ata = "CurveAta1111111111111111111111111111111"
+        holder = "Holder111111111111111111111111111111111"
+
+        def rpc(method, params):
+            if method == "getTokenAccountsByOwner":
+                return {"value": [{"pubkey": curve_ata}]}
+            if method == "getTokenLargestAccounts":
+                return {"value": [
+                    {"address": curve_ata, "uiAmount": 800.0},
+                    {"address": holder, "uiAmount": 50.0},
+                ]}
+            if method == "getTokenSupply":
+                return {"value": {"uiAmount": 1000.0}}
+            raise AssertionError(method)
+
+        excluded = owner_token_accounts(rpc, "CurvePda", "Mint")
+        self.assertEqual(excluded, [curve_ata])
+        raw = holder_concentration(rpc, "MintCurveIncl", [])
+        self.assertGreaterEqual(raw["top10_pct"], 80.0)
+        fixed = holder_concentration(rpc, "MintCurveExcl", excluded)
+        self.assertLess(fixed["top10_pct"], 40.0)
+
+    def test_sim_safety_gate_ignores_rpc_errors_and_names_freeze(self) -> None:
+        import server
+        server.auto.execution_mode = "sim"
+        mint = "MintSafetyRpc11111111111111111111111"
+        server.bot.tokens[mint] = {
+            "goplus": {"status": "error", "risky": False, "flags": []},
+            "holders": {"status": "error", "error": "rpc_429", "top10_pct": None},
+            "row": {"sniper_risk": True, "top10_holder_pct": None},
+        }
+        self.assertIsNone(server.token_safety_block(mint, server.bot.tokens[mint]["row"]))
+        server.bot.tokens[mint]["goplus"] = {"status": "ok", "risky": True, "flags": ["freeze authority active"]}
+        self.assertEqual(
+            server.token_safety_block(mint, server.bot.tokens[mint]["row"]),
+            "token safety gate: freeze_auth",
+        )
 
     def test_stop_clears_desired_running(self) -> None:
         bot = AutoTrader()

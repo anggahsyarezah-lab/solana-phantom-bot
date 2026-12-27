@@ -1016,11 +1016,13 @@ class AutoTrader:
         if row.get("dev_sold"):
             return "dev sold early"
         gp = row.get("goplus") or {}
-        if gp.get("status") == "ok" and gp.get("risky"):
-            return "token safety gate"
         flags = " ".join(str(x).lower() for x in (gp.get("flags") or []))
-        if "mint authority" in flags or "freeze authority" in flags:
-            return "token safety gate"
+        if gp.get("status") == "ok" and "freeze authority" in flags:
+            return "token safety gate: freeze_auth"
+        if gp.get("status") == "ok" and "mint authority" in flags:
+            return "token safety gate: mint_auth"
+        if gp.get("status") == "ok" and ("non-transferable" in flags or "transfer hook" in flags):
+            return "token safety gate: transfer_hook"
         if float(row.get("dev_buy_pct") or 0) > 8.0:
             return "dev buy too large"
         if row.get("copycat"):
