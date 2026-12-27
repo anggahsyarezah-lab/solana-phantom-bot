@@ -715,12 +715,14 @@ function applyState(d){
       $("pnlLine").innerHTML = '<span class="muted">Connect Phantom untuk melihat saldo asli</span>';
     }
   }
-  const running = d.session && d.session.running;
+  const autoOn = !!((d.auto||{}).running);
+  const running = autoOn || (d.session && d.session.running);
   let st = running ? "• scanning" : "• paused";
-  if (p.halted_reason && !((d.auto||{}).running)) st = "• halted: " + p.halted_reason;
-  const openPos = (p.positions||[]);
+  if (p.halted_reason && !autoOn) st = "• halted: " + p.halted_reason;
+  const openPos = autoOn ? (((d.auto||{}).positions) || []) : (p.positions||[]);
   if (running && openPos.length) st = "• holding " + openPos.map(x => "$"+x.symbol).slice(0,2).join(", ");
-  if ((d.stats||{}).waiting) st += " • watching " + d.stats.waiting;
+  const watching = (d.stats||{}).waiting || 0;
+  if (watching) st += " • watching " + watching;
   $("statusLine").textContent = st;
   const el = Math.round((d.session||{}).elapsed_sec||0);
   $("sessTimer").textContent = "SESSION " + pad(Math.floor(el/3600)) + ":" + pad(Math.floor(el%3600/60)) + ":" + pad(el%60);
@@ -729,7 +731,7 @@ function applyState(d){
   $("stAnalyzed").textContent = s.analyzed||0;
   $("stRejected").textContent = s.rejected||0;
   $("stRugs").textContent = s.rugs_blocked||0;
-  $("stTrades").textContent = s.trades||0;
+  $("stTrades").textContent = autoOn ? (((d.auto||{}).sim_trades) || 0) : (s.trades||0);
   paintAutoBtn(!!((d.auto||{}).running), d.feed_source === "RECONNECTING");
   paintModeBanner(((d.auto||{}).execution_mode) || "sim");
   paintPreflight(((d.auto||{}).preflight) || null, d);
@@ -826,7 +828,7 @@ function renderHud(d){
   const denom = Math.max(equity, 0.0001);
   if ($("barActive")) $("barActive").style.width = Math.min(100, activeSol / denom * 100) + "%";
   if ($("barReserve")) $("barReserve").style.width = Math.min(100, reserve / denom * 100) + "%";
-  const realized = Number(ready.net_pnl_sol || 0);
+  const realized = Number(auto.sim_realized_idr != null ? (Number(auto.sim_realized_idr) / Math.max(rate, 1)) : (ready.net_pnl_sol || 0));
   if ($("barRealized")) $("barRealized").style.width = Math.min(100, Math.abs(realized) / denom * 100) + "%";
   if ($("hudActive")) $("hudActive").textContent = liveMode
     ? ("ACTIVE " + activeSol.toFixed(4) + " SOL · " + fmtIdr(activeSol * rate, true) + " · " + positions.length + " posisi")
@@ -836,7 +838,7 @@ function renderHud(d){
     : ("RESERVE " + fmtIdr(auto.sim_balance_idr != null ? auto.sim_balance_idr : reserve * rate));
   if ($("hudRealized")) $("hudRealized").textContent = liveMode
     ? ("REALIZED " + realized.toFixed(4) + " SOL · " + fmtIdrSigned(realized * rate) + " setelah fee")
-    : ("REALIZED " + fmtIdrSigned(realized * rate) + " setelah fee");
+    : ("REALIZED " + fmtIdrSigned(auto.sim_realized_idr != null ? auto.sim_realized_idr : realized * rate) + " setelah fee");
   const focus = d.active || (d.feed || [])[0] || {};
   if ($("radarScore")) $("radarScore").textContent = focus.score != null ? focus.score : "—";
   if ($("radarSym")) $("radarSym").textContent = "$" + (focus.symbol || "—");
@@ -1015,11 +1017,19 @@ async function openSummary(stopped){
   $("smMult").className = "mono " + (finalIdr >= startIdr ? "green" : "red");
   $("smPnl").textContent = fmtIdrSigned(finalIdr - startIdr);
   $("smPnl").className = "mono " + ((s.pnl_usd||0) >= 0 ? "green" : "red");
-  $("smAnalyzed").textContent = s.analyzed||0; $("smRejected").textContent = s.rejected||0;
-  $("smRugs").textContent = s.rugs_blocked||0; $("smTrades").textContent = s.trades||0;
-  const tl = s.closed_trades || [];
-  $("smTradesList").innerHTML = tl.length ? tl.map(t => '<div class="trow"><span>$'+esc(t.symbol)+' <span class="muted">'+esc(t.reason)+'</span></span><span class="mono '+(t.pnl_usd>=0?"green":"red")+'">'+fmtIdrSigned((t.pnl_usd||0) * fx)+' ('+(t.pnl_pct>=0?"+":"")+t.pnl_pct.toFixed(1)+'%)</span></div>').join("")
-      + (s.open_positions||[]).map(t => '<div class="trow"><span>$'+esc(t.symbol)+' <span class="muted">open</span></span><span class="mono '+(t.pnl_usd>=0?"green":"red")+'">'+fmtIdrSigned((t.pnl_usd||0) * fx)+'</span></div>').join("")
+  const autoOn = !!auto.running;
+  const statsNow = (state.data && state.data.stats) || {};
+  $("smAnalyzed").textContent = autoOn ? (statsNow.analyzed||0) : (s.analyzed||0);
+  $("smRejected").textContent = autoOn ? (statsNow.rejected||0) : (s.rejected||0);
+  $("smRugs").textContent = autoOn ? (statsNow.rugs_blocked||0) : (s.rugs_blocked||0);
+  $("smTrades").textContent = autoOn ? (auto.sim_trades||0) : (s.trades||0);
+  const tl = autoOn ? (auto.closed_trades || []) : (s.closed_trades || []);
+  $("smTradesList").innerHTML = tl.length || (autoOn && (auto.positions||[]).length) ? tl.map(t => {
+      const pnlIdr = autoOn ? Number(t.pnl_idr || 0) : ((t.pnl_usd||0) * fx);
+      const up = autoOn ? pnlIdr >= 0 : (t.pnl_usd||0) >= 0;
+      return '<div class="trow"><span>$'+esc(t.symbol)+' <span class="muted">'+esc(t.reason||"")+'</span></span><span class="mono '+(up?"green":"red")+'">'+fmtIdrSigned(pnlIdr)+' ('+(Number(t.pnl_pct||0)>=0?"+":"")+Number(t.pnl_pct||0).toFixed(1)+'%)</span></div>';
+    }).join("")
+      + (autoOn ? (auto.positions||[]) : (s.open_positions||[])).map(t => '<div class="trow"><span>$'+esc(t.symbol)+' <span class="muted">open</span></span><span class="mono '+(Number(t.pnl_pct||0)>=0?"green":"red")+'">'+(Number(t.pnl_pct||0)>=0?"+":"")+Number(t.pnl_pct||0).toFixed(1)+'%</span></div>').join("")
     : '<div class="empty">Belum ada trade SIM.</div>';
   const ph = (s.phantom_log||[]);
   $("smPhWrap").style.display = ph.length ? "" : "none";

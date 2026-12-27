@@ -658,10 +658,10 @@ class AutoTrader:
         self.event("ctrl", "SIM direset ke Rp 83.000.000")
 
     def mark_equity(self) -> None:
-        unreal = 0.0
+        locked = 0.0
         for p in self.positions.values():
-            unreal += float(p.get("entry_sol") or 0) * float(p.get("pnl_pct") or 0) / 100.0
-        equity = (self.sim_balance if self.execution_mode == "sim" else self.last_balance) + unreal
+            locked += float(p.get("entry_sol") or 0) * (1.0 + float(p.get("pnl_pct") or 0) / 100.0)
+        equity = (self.sim_balance if self.execution_mode == "sim" else self.last_balance) + locked
         self.equity_curve.append(round(equity, 6))
         self.equity_curve = self.equity_curve[-80:]
         self.peak_equity = max(self.peak_equity, equity)
@@ -708,7 +708,7 @@ class AutoTrader:
         self.config["consecutive_loss_limit"] = 3
         self.config["consecutive_loss_pause_sec"] = 300.0
         if self.aggression == "aggressive":
-            self.config["confirm_sec"] = 3.0
+            self.config["confirm_sec"] = 1.0
             self.config["min_momentum"] = 0.15
             self.config["min_analyst_score"] = min(float(self.config["min_analyst_score"]), 72.0)
             self.config["partial_tp_pct"] = min(float(self.config["partial_tp_pct"]), 28.0)
@@ -1047,7 +1047,8 @@ class AutoTrader:
         buy_for_edge = float(self.config.get("buy_amount_sol") or 0.02)
         liquidity = float(row.get("v_sol") or mcap_sol or 0)
         if liquidity > 0:
-            buy_for_edge = min(buy_for_edge, max(0.01, liquidity * 0.025))
+            # Keep the checked size inside the curve depth the edge gate accepts.
+            buy_for_edge = min(buy_for_edge, max(0.01, liquidity / 12.0))
         edge_block = net_edge_block(row, mcap_sol, buy_for_edge,
                                     float(self.config.get("slippage_pct") or 4.0),
                                     float(self.config.get("priority_fee_sol") or 0.0001))
@@ -1072,11 +1073,18 @@ class AutoTrader:
             return None
         sim_aggressive = self.execution_mode == "sim" and self.aggression == "aggressive"
         if sim_aggressive:
-            if len(prices) < 2:
+            buys = float(row.get("buys") or 0)
+            sells = float(row.get("sells") or 0)
+            reserve_sol = float(row.get("v_sol") or mcap_sol or 0)
+            bonding_now = float(row.get("bonding_pct") or 0)
+            strong = buys >= sells and reserve_sol >= 28.0 and bonding_now >= 6.0
+            if not prices:
                 return "confirming ticks"
-            if prices[-1] < prices[-2]:
+            if len(prices) < 2 and not strong:
+                return "confirming ticks"
+            if len(prices) >= 2 and prices[-1] < prices[-2]:
                 return "fakeout"
-            if prices[-1] < prices[0]:
+            if len(prices) >= 2 and prices[-1] < prices[0]:
                 return "no momentum"
             return None
         if self.aggression == "aggressive" and len(prices) < 3:

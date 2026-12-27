@@ -526,8 +526,11 @@ class Bot:
                 self.holder_queue.put_nowait(t.mint)
             except asyncio.QueueFull:
                 info["holders"] = {"status": "error"}
-        if feed == FEED_LIVE and t.bonding_curve_key:
-            self.watch[t.mint] = {"curve": t.bonding_curve_key, "until": now + 900, "kind": "scan"}
+        if feed == FEED_LIVE:
+            curve = t.bonding_curve_key or bonding_curve_pda(t.mint)
+            if curve:
+                info["bonding_curve_key"] = curve
+                self.watch[t.mint] = {"curve": curve, "until": now + 900, "kind": "scan"}
         self._reevaluate(t.mint)
         if self.active_mint is None:
             self.active_mint = t.mint
@@ -701,6 +704,13 @@ class Bot:
             r["market_cap_usd"] = round(info["mcap_sol"] * self.sol_usd, 0)
             r["bonding_pct"] = round(info.get("bonding_pct", 0.0), 2)
             r["age_sec"] = round(now - info["created"], 0)
+            if auto.running:
+                held = mint in auto.positions
+                r["sim_open"] = held
+                if held:
+                    r["action"] = "BOUGHT"
+                elif r.get("action") == "BOUGHT":
+                    r["action"] = ""
             feed.append(r)
         if (self.active_mint is None or self.active_mint not in self.tokens) and feed:
             self.active_mint = feed[0]["mint"]
@@ -740,6 +750,7 @@ class Bot:
                 "sim_balance_idr": round(sol_to_idr(auto.sim_balance if auto.execution_mode == "sim" else float((auto.ledgers.get("sim") or {}).get("balance") or 0), self.sol_usd, self.usd_idr), 0),
                 "sim_start_idr": SIM_START_IDR,
                 "sim_equity_idr": round(sol_to_idr(_sim_equity_sol(), self.sol_usd, self.usd_idr), 0),
+                "sim_realized_idr": round(sol_to_idr(_sim_realized_sol(), self.sol_usd, self.usd_idr), 0),
                 "sim_trades": int(auto.sim_trade_count()),
                 "open_positions": len(auto.positions),
                 "positions": [{
@@ -905,6 +916,11 @@ async def pretrade_quote_ok(mint: str, amount_sol: float, slippage: float) -> Op
     if v_sol > 0:
         return None
     return last_err
+
+
+def _sim_realized_sol() -> float:
+    history = auto.history if auto.execution_mode == "sim" else list((auto.ledgers.get("sim") or {}).get("history") or [])
+    return sum(float(row.get("pnl_sol") or 0) for row in history if row.get("side") == "sell")
 
 
 def _sim_equity_sol() -> float:
@@ -1113,7 +1129,15 @@ async def live_feed_loop() -> None:
                 last_sub = 0.0
                 while True:
                     if not trade_denied and time.time() - last_sub > 5:
-                        keys = [m for m in bot.watch if m not in subscribed][:50]
+                        keys = []
+                        for mint, info in list(bot.tokens.items()):
+                            verdict = ((info.get("row") or {}).get("verdict"))
+                            if mint in subscribed:
+                                continue
+                            if mint in bot.watch or verdict == "PASSED" or mint in auto.positions:
+                                keys.append(mint)
+                            if len(keys) >= 50:
+                                break
                         if keys:
                             await ws.send(json.dumps({"method": "subscribeTokenTrade", "keys": keys}))
                             subscribed.update(keys)
@@ -1708,8 +1732,12 @@ async def auto_engine_loop() -> None:
             if amount > float(auto.config["buy_amount_ceiling_sol"]):
                 amount = float(auto.config["buy_amount_ceiling_sol"])
             liquidity = float(row.get("v_sol") or mcap or 0)
+            if auto.execution_mode == "sim":
+                sol_idr = max(1.0, float(bot.sol_usd or 0) * float(bot.usd_idr or 0))
+                amount = min(max(amount, 4_000_000.0 / sol_idr), 8_000_000.0 / sol_idr)
+                amount = min(amount, max(0.0, float(auto.sim_balance) - float(auto.config.get("min_sol_reserve") or 0.015)))
             if liquidity > 0:
-                amount = min(amount, max(0.01, liquidity * 0.025))
+                amount = min(amount, max(0.01, liquidity / 12.0))
             if amount < 0.005:
                 continue
             safety = token_safety_block(mint, row)

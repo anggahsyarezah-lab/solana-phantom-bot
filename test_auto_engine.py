@@ -347,7 +347,7 @@ class AutoEngineTest(unittest.TestCase):
         bot = AutoTrader()
         self.assertEqual(bot.aggression, "aggressive")
         bot.refresh_autopilot(0.5, 0.1)
-        self.assertEqual(bot.config["confirm_sec"], 3.0)
+        self.assertEqual(bot.config["confirm_sec"], 1.0)
         self.assertGreaterEqual(int(bot.config["max_open_positions"]), 4)
 
     def test_filter_recounts_when_passed_token_dumps(self) -> None:
@@ -620,6 +620,40 @@ class AutoEngineTest(unittest.TestCase):
         withdraw_src = inspect.getsource(server.api_auto_withdraw)
         self.assertIn("owner_wallet()", withdraw_src)
         self.assertIn("destination is fixed", withdraw_src)
+
+    def test_aggressive_sim_enters_on_first_strong_tick(self) -> None:
+        bot = AutoTrader()
+        bot.execution_mode = "sim"
+        bot.aggression = "aggressive"
+        bot.config["min_analyst_score"] = 70
+        bot.config["confirm_sec"] = 0
+        mint = "MintFastTick1111111111111111111111"
+        row = {
+            "verdict": "PASSED", "score": 90, "bonding_pct": 18, "creator": "Dev",
+            "symbol": "FAST", "buys": 6, "sells": 2, "unique_buyers": 4, "trade_samples": 6,
+            "v_sol": 32.0, "price_hist": [1.0],
+        }
+        bot.note_candidate(mint, row, 1.0, 32)
+        bot.watch[mint]["first"] = time.time() - 2
+        self.assertIsNone(bot.entry_ready(mint, row, 1.0, 32))
+
+    def test_mark_equity_keeps_open_position_capital(self) -> None:
+        bot = AutoTrader()
+        bot.execution_mode = "sim"
+        bot.sim_balance = 70.0
+        bot.open_position("MintEq11111111111111111111111111111", "EQ", 4.0, 1.0, 1)
+        bot.mark_equity()
+        self.assertAlmostEqual(bot.equity_curve[-1], 74.0, places=6)
+        bot.mark_price("MintEq11111111111111111111111111111", 1.1)
+        bot.mark_equity()
+        self.assertAlmostEqual(bot.equity_curve[-1], 74.4, places=6)
+
+    def test_hud_binds_to_auto_bot_when_running(self) -> None:
+        html = Path("static/index.html").read_text(encoding="utf-8")
+        block = html.split("function applyState(d){", 1)[1].split("function savedIdentity", 1)[0]
+        self.assertIn("sim_trades", block)
+        self.assertIn("positions", block)
+        self.assertIn("autoOn ? (((d.auto||{}).sim_trades) || 0)", block)
 
     def test_short_history_does_not_block_watch_ticks(self) -> None:
         bot = AutoTrader()
