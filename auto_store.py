@@ -37,7 +37,7 @@ def _sqlite() -> sqlite3.Connection:
 
 def _pg_conn():
     import psycopg
-    return psycopg.connect(_database_url())
+    return psycopg.connect(_database_url(), connect_timeout=5)
 
 
 def ensure_schema() -> None:
@@ -77,7 +77,7 @@ def load_state() -> Optional[Dict[str, Any]]:
 
 def save_state(payload: Dict[str, Any]) -> None:
     ensure_schema()
-    blob = json.dumps(payload, separators=(",", ":"), sort_keys=True)
+    blob = json.dumps(payload, separators=(",", ":"), sort_keys=True, default=str)
     now = time.time()
     if _database_url():
         with _pg_conn() as conn:

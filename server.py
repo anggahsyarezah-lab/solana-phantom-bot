@@ -141,8 +141,13 @@ HOST = os.environ.get("HOST", "0.0.0.0")
 PORT = int(os.environ.get("PORT", "8083"))
 
 FEED_LIVE = "LIVE PUMP.FUN STREAM"
+FEED_HTTP = "LIVE PUMP.FUN (HTTP FALLBACK)"
 FEED_SIM = "OFFLINE SIM FEED"
 FEED_RECONNECT = "RECONNECTING"
+
+
+def feed_is_live() -> bool:
+    return bool(bot.feed_live and bot.feed_source in (FEED_LIVE, FEED_HTTP))
 
 _B58_RE = re.compile(r"^[1-9A-HJ-NP-Za-km-z]{32,44}$")
 
@@ -161,7 +166,7 @@ def valid_pubkey(s: Any) -> bool:
 def _http(url: str, payload: Optional[Any] = None, timeout: float = 8.0,
           headers: Optional[Dict[str, str]] = None, raw: bool = False) -> Any:
     data = None
-    hdrs = {"User-Agent": "ApexPump-PWA/1.0", "Accept": "*/*"}
+    hdrs = {"User-Agent": "Mozilla/5.0 ApexPump/1.0", "Accept": "application/json"}
     if isinstance(payload, (dict, list)):
         data = json.dumps(payload).encode()
         hdrs["Content-Type"] = "application/json"
@@ -1092,8 +1097,8 @@ def parse_new_token(d: Dict[str, Any]) -> Optional[TokenInfo]:
 async def live_http_fallback_loop() -> None:
     while True:
         await asyncio.sleep(8.0)
-        intake_stale = (time.time() - float(bot.last_new_token or 0)) > 45.0
-        if FORCE_SIM or (bot.feed_live and not intake_stale):
+        ws_down = (not bot.live_connected) or (time.time() - float(bot.last_live_msg or 0) > 10.0)
+        if FORCE_SIM or not ws_down:
             continue
         try:
             data = await asyncio.to_thread(
@@ -1109,10 +1114,24 @@ async def live_http_fallback_loop() -> None:
             for pair in pairs[:20]:
                 base = pair.get("baseToken") or {}
                 mint = str(base.get("address") or "")
+                tx = ((pair.get("txns") or {}).get("m5") or {})
+                buys = int(tx.get("buys") or 0)
+                sells = int(tx.get("sells") or 0)
                 if not mint or mint in bot.tokens:
                     px = float(pair.get("priceNative") or 0)
                     if mint in bot.tokens and px > 0:
                         bot.handle_price(mint, px)
+                    info = bot.tokens.get(mint)
+                    if info is not None and (buys or sells):
+                        row = info["row"]
+                        row["buys"] = max(int(row.get("buys") or 0), buys)
+                        row["sells"] = max(int(row.get("sells") or 0), sells)
+                        row["trade_samples"] = max(int(row.get("trade_samples") or 0), buys + sells)
+                        # DexScreener counts buys, not unique wallets. Use it only as the
+                        # observed buyer floor when the trade stream is down.
+                        if not bot.live_connected:
+                            row["unique_buyers"] = max(int(row.get("unique_buyers") or 0), min(buys, 40))
+                            row["buyer_growth"] = 1 if buys >= 8 else int(row.get("buyer_growth") or 0)
                     continue
                 price = float(pair.get("priceNative") or 0)
                 mcap_usd = float(pair.get("marketCap") or pair.get("fdv") or 0)
@@ -1126,15 +1145,23 @@ async def live_http_fallback_loop() -> None:
                     ts=time.time(),
                 )
                 bot.handle_new_token(tok, FEED_LIVE)
+                info = bot.tokens.get(mint)
+                if info is not None and (buys or sells):
+                    row = info["row"]
+                    row["buys"] = buys
+                    row["sells"] = sells
+                    row["trade_samples"] = buys + sells
+                    row["unique_buyers"] = min(buys, 40)
+                    row["buyer_growth"] = 1 if buys >= 8 else 0
                 if price > 0:
                     bot.handle_price(mint, price)
                 added += 1
         if added or pairs:
             if not bot.live_connected:
-                bot.feed_source = FEED_LIVE
+                bot.feed_source = FEED_HTTP
                 bot.feed_detail = "HTTP fallback: DexScreener pump.fun pairs"
                 bot.feed_live = True
-            bot.last_live_msg = time.time()
+                bot.last_live_msg = time.time()
 
 
 async def live_feed_loop() -> None:
@@ -1146,8 +1173,12 @@ async def live_feed_loop() -> None:
             continue
         url = PUMPPORTAL_WS + (f"?api-key={PUMPPORTAL_API_KEY}" if PUMPPORTAL_API_KEY else "")
         try:
-            async with websockets.connect(url, open_timeout=15, ping_interval=25, ping_timeout=90,
-                                          close_timeout=3, max_size=2 ** 22) as ws:
+            async with websockets.connect(
+                url, open_timeout=10, ping_interval=20, ping_timeout=20,
+                close_timeout=5, max_size=2 ** 22,
+                additional_headers={"User-Agent": "Mozilla/5.0 ApexPump/1.0"},
+                user_agent_header="Mozilla/5.0 ApexPump/1.0",
+            ) as ws:
                 await ws.send(json.dumps({"method": "subscribeNewToken"}))
                 first = await asyncio.wait_for(ws.recv(), timeout=20)
                 bot.live_connected = True
@@ -1225,7 +1256,7 @@ async def live_feed_loop() -> None:
             bot.feed_detail = f"PumpPortal reconnecting ({type(e).__name__})"
             bot.event("feed", f"PumpPortal reconnecting ({type(e).__name__}); new SIM entries paused")
             feed_failures += 1
-            await asyncio.sleep(min(2.0 ** min(feed_failures, 4), 20.0))
+            await asyncio.sleep(min(2.0 ** min(feed_failures, 3), 10.0))
 
 
 # ============================================================ RPC price polling
@@ -1244,7 +1275,7 @@ def decode_curve(data_b64: str) -> Optional[Dict[str, Any]]:
 async def rpc_poll_loop() -> None:
     while True:
         await asyncio.sleep(3.0)
-        if bot.feed_source not in (FEED_LIVE, FEED_RECONNECT):
+        if bot.feed_source not in (FEED_LIVE, FEED_HTTP, FEED_RECONNECT):
             continue
         now = time.time()
         async with bot.lock:
@@ -1484,7 +1515,7 @@ def persist_auto() -> None:
         PERSIST_OK = True
     except Exception as e:
         PERSIST_OK = False
-        log.warning("auto persist failed: %s", type(e).__name__)
+        log.warning("auto persist failed: %s: %s", type(e).__name__, str(e)[:180])
 
 
 def persist_paper() -> None:
@@ -1769,9 +1800,22 @@ async def auto_engine_loop() -> None:
             auto.last_heartbeat = time.time()
             if auto.execution_mode == "live" and int(auto.last_heartbeat) % 30 < 2:
                 await reconcile_auto_positions()
-            if time.time() - float(getattr(auto, "last_persist_at", 0) or 0) >= 8.0:
-                await asyncio.to_thread(persist_auto)
+            if (not getattr(auto, "persist_busy", False)
+                    and time.time() - float(getattr(auto, "last_persist_at", 0) or 0) >= 8.0):
+                auto.persist_busy = True
                 auto.last_persist_at = time.time()
+
+                async def _persist_bg() -> None:
+                    try:
+                        await asyncio.wait_for(asyncio.to_thread(persist_auto), timeout=6.0)
+                    except Exception as exc:
+                        global PERSIST_OK
+                        PERSIST_OK = False
+                        log.warning("auto persist timeout: %s", type(exc).__name__)
+                    finally:
+                        auto.persist_busy = False
+
+                asyncio.create_task(_persist_bg())
             await manage_open_positions()
             if auto.execution_mode == "sim":
                 sol = auto.sim_balance
@@ -1784,7 +1828,7 @@ async def auto_engine_loop() -> None:
             if not auto.running:
                 auto.last_entry_reason = "auto bot is paused"
                 continue
-            if bot.feed_source != FEED_LIVE or not bot.feed_live:
+            if not feed_is_live():
                 auto.last_entry_reason = "feed not live"
                 continue
             if auto.execution_mode == "live" and not secrets_ready():
@@ -2129,7 +2173,7 @@ async def _json_body(request: Request) -> Dict[str, Any]:
 
 def preflight_status() -> Dict[str, Any]:
     ready = readiness_score(auto._ledger_snapshot() if auto.execution_mode == "sim" else auto.ledgers["sim"])
-    feed_ok = bool(bot.feed_live and bot.feed_source == FEED_LIVE)
+    feed_ok = feed_is_live()
     rpc_ok = bool(RPC_OK or (LAST_RPC_OK and time.time() - LAST_RPC_OK < 180))
     gas_ok = True
     if auto.execution_mode == "live":

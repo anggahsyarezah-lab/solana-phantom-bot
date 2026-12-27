@@ -761,6 +761,7 @@ class AutoTrader:
         self.config["trailing_stop_pct"] = 12.0
         self.config["max_hold_sec"] = 120.0
         self.config["max_hold_minutes"] = 2.0
+        self.config["min_analyst_score"] = 70.0
 
     def bump_fees(self) -> None:
         self.slippage_bps_live = min(800.0, self.slippage_bps_live + 150.0)

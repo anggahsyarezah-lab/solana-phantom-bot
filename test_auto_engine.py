@@ -1,6 +1,7 @@
 """Auto Bot persistence, resume, and exit-logic tests."""
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 import time
@@ -164,6 +165,29 @@ class AutoEngineTest(unittest.TestCase):
         self.assertIn("SimMint111111111111111111111111111111", restored.positions)
         restored.switch_mode("live")
         self.assertIn("LiveMint11111111111111111111111111111", restored.positions)
+
+    def test_organic_score_clears_entry_floor(self) -> None:
+        bot = AutoTrader()
+        bot.execution_mode = "sim"
+        bot.refresh_autopilot(20.0, 0.6)
+        self.assertLessEqual(float(bot.config["min_analyst_score"]), 70.0)
+        mint = "MintScoreFloor11111111111111111111"
+        row = {
+            "verdict": "PASSED", "score": 76, "bonding_pct": 28, "creator": "Dev", "age_sec": 30,
+            "unique_buyers": 9, "buyer_growth": 1, "buys": 12, "sells": 4, "holders_status": "ok",
+            "top10_holder_pct": 16, "price_hist": [1.0, 1.02, 1.04],
+        }
+        bot.note_candidate(mint, row, 1.00, 40)
+        bot.watch[mint]["first"] = time.time() - 25
+        bot.note_candidate(mint, row, 1.02, 41)
+        bot.note_candidate(mint, row, 1.04, 42)
+        self.assertNotEqual(bot.entry_ready(mint, row, 1.04, 42), "score below minimum")
+
+    def test_persist_payload_is_json_safe(self) -> None:
+        bot = AutoTrader()
+        bot.block_creator("BadCreatorPersist111")
+        blob = json.dumps(bot.persist_payload(), default=str)
+        self.assertIn("BadCreatorPersist111", blob)
 
     def test_curve_impact_and_pump_fee_are_cost_realistic(self) -> None:
         from auto_trader import curve_impact_pct
