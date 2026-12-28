@@ -246,8 +246,6 @@ def sniper_heuristic(dev_buy_pct: float, bonding_pct: float, age_sec: float, top
     reasons = []
     if dev_buy_pct >= 6.0 and age_sec <= 90:
         reasons.append("large early dev buy")
-    if bonding_pct >= 25.0 and age_sec <= 45:
-        reasons.append("bonding jumped in first seconds")
     if top10_pct is not None and top10_pct >= 55.0 and age_sec <= 180:
         reasons.append("top holders concentrated early")
     return {"sniper_risk": bool(reasons), "sniper_reasons": reasons}

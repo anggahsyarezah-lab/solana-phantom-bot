@@ -1096,8 +1096,8 @@ def parse_new_token(d: Dict[str, Any]) -> Optional[TokenInfo]:
 
 async def live_http_fallback_loop() -> None:
     while True:
-        await asyncio.sleep(8.0)
         ws_down = (not bot.live_connected) or (time.time() - float(bot.last_live_msg or 0) > 10.0)
+        await asyncio.sleep(4.0 if ws_down else 8.0)
         if FORCE_SIM or not ws_down:
             continue
         try:
@@ -1250,11 +1250,16 @@ async def live_feed_loop() -> None:
             raise
         except Exception as e:
             bot.live_connected = False
-            bot.feed_live = False
             log.warning("PumpPortal unavailable: %s: %s", type(e).__name__, e)
-            bot.feed_source = FEED_RECONNECT
-            bot.feed_detail = f"PumpPortal reconnecting ({type(e).__name__})"
-            bot.event("feed", f"PumpPortal reconnecting ({type(e).__name__}); new SIM entries paused")
+            fallback_fresh = bot.feed_source == FEED_HTTP and (time.time() - float(bot.last_live_msg or 0)) < 30.0
+            if fallback_fresh:
+                bot.feed_live = True
+                bot.feed_detail = "HTTP fallback active while PumpPortal reconnects"
+            else:
+                bot.feed_live = False
+                bot.feed_source = FEED_RECONNECT
+                bot.feed_detail = f"PumpPortal reconnecting ({type(e).__name__})"
+                bot.event("feed", f"PumpPortal reconnecting ({type(e).__name__}); HTTP fallback starting")
             feed_failures += 1
             await asyncio.sleep(min(2.0 ** min(feed_failures, 3), 10.0))
 
@@ -1738,6 +1743,10 @@ async def fill_pending_sim() -> None:
     auto.apply_sim_buy(amount, mint, v_sol, v_tokens)
     auto.record_fill(1000.0, float(auto.config.get("slippage_pct") or 4.0), curve_impact_safe(amount, v_sol, v_tokens))
     auto.open_position(mint, str(pending.get("symbol") or "?"), amount, price, 0.0, str(pending.get("creator") or ""))
+    auto.positions[mint]["entry_age_sec"] = round(float(pending.get("age_sec") or 0), 1)
+    auto.positions[mint]["entry_bonding_pct"] = round(float(pending.get("bonding_pct") or 0), 2)
+    auto.positions[mint]["entry_buyers"] = int(pending.get("buyers") or 0)
+    auto.positions[mint]["entry_ratio"] = round(float(pending.get("ratio") or 0), 2)
     auto.positions[mint]["entry_score"] = float(pending.get("score") or 0)
     auto.positions[mint]["score"] = float(pending.get("score") or 0)
     auto.record_trade("buy", mint, str(pending.get("symbol") or "?"), "", amount, "sim entry")
@@ -1830,6 +1839,7 @@ async def auto_engine_loop() -> None:
                 continue
             if not feed_is_live():
                 auto.last_entry_reason = "feed not live"
+                auto.last_buy_block = "feed not live"
                 continue
             if auto.execution_mode == "live" and not secrets_ready():
                 auto.last_entry_reason = "burner secrets are not configured"
@@ -1878,7 +1888,12 @@ async def auto_engine_loop() -> None:
                             candidates.append((mint, row, price))
                         else:
                             auto.note_skip(mint, str(row.get("symbol") or "?"), reason)
-            if not candidates or auto.pending_sim:
+            if auto.pending_sim:
+                auto.last_entry_reason = "sim fill pending"
+                continue
+            if not candidates:
+                if not auto.last_entry_reason:
+                    auto.last_entry_reason = "no qualifying token"
                 continue
             mint, row, price = candidates[0]
             amount = float(auto.config["buy_amount_sol"])
@@ -1899,6 +1914,10 @@ async def auto_engine_loop() -> None:
                     "mint": mint, "symbol": str(row.get("symbol") or "?"), "amount": amount,
                     "creator": str(row.get("creator") or ""), "score": float(row.get("score") or 0),
                     "decided_at": time.time(),
+                    "age_sec": float(row.get("age_sec") or 0),
+                    "bonding_pct": float(row.get("bonding_pct") or 0),
+                    "buyers": int(row.get("unique_buyers") or 0),
+                    "ratio": float(row.get("buys") or 0) / max(float(row.get("sells") or 0), 1.0),
                 }
                 auto.event("tx", f"SIM antre ${row.get('symbol')} , isi setelah latensi 1 detik")
             else:
@@ -2223,11 +2242,6 @@ async def api_state(request: Request):
 
 @app.get("/api/health")
 async def api_health():
-    if not (RPC_OK and LAST_RPC_OK and time.time() - LAST_RPC_OK < 60):
-        try:
-            await _rpc("getHealth", [], 3.0)
-        except Exception:
-            pass
     return {
         "ok": True,
         "app": "ApexPump",

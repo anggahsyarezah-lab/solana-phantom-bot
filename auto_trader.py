@@ -1123,6 +1123,7 @@ class AutoTrader:
     def open_position(self, mint: str, symbol: str, entry_sol: float, price: float, token_amount: float, creator: str = "") -> None:
         self.positions[mint] = {
             "mint": mint, "symbol": symbol, "creator": creator, "entry_sol": entry_sol, "token_amount": token_amount,
+            "entry_age_sec": None, "entry_bonding_pct": None, "entry_buyers": None, "entry_ratio": None,
             "entry_price": price, "live_price": price, "peak_price": price,
             "pnl_pct": 0.0, "peak_pnl_pct": 0.0, "opened_at": time.time(),
             "partial_tp_done": False, "second_tp_done": False, "be_armed": False,

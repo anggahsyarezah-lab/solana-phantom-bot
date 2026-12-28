@@ -166,6 +166,13 @@ class AutoEngineTest(unittest.TestCase):
         restored.switch_mode("live")
         self.assertIn("LiveMint11111111111111111111111111111", restored.positions)
 
+    def test_fast_bonding_alone_is_not_a_sniper_flag(self) -> None:
+        from live import sniper_heuristic
+        flagged = sniper_heuristic(1.0, 40.0, 30.0, None)
+        self.assertFalse(flagged["sniper_risk"])
+        early_dev = sniper_heuristic(7.0, 40.0, 30.0, None)
+        self.assertTrue(early_dev["sniper_risk"])
+
     def test_organic_score_clears_entry_floor(self) -> None:
         bot = AutoTrader()
         bot.execution_mode = "sim"
