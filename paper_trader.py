@@ -113,6 +113,12 @@ class PaperTrader:
             return "paused"
         if self.halted_reason:
             return self.halted_reason
+        eq = self.equity()
+        if self.day_start_equity > 0:
+            dd = (self.day_start_equity - eq) / self.day_start_equity * 100.0
+            if dd >= self.s.daily_loss_cap_pct:
+                self.halted_reason = "Daily Loss Cap"
+                return self.halted_reason
         if mint in self.positions or mint in self.traded_mints:
             return "already traded"
         if len(self.positions) >= self.s.max_concurrent:

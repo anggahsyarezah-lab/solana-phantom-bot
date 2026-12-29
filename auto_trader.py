@@ -1225,6 +1225,12 @@ class AutoTrader:
             "hold_sec": max(0.0, time.time() - float(p.get("opened_at") or time.time())),
             "reason": reason,
             "symbol": p.get("symbol"),
+            "entry_age_sec": p.get("entry_age_sec"),
+            "entry_bonding_pct": p.get("entry_bonding_pct"),
+            "entry_buyers": p.get("entry_buyers"),
+            "entry_ratio": p.get("entry_ratio"),
+            "exit_price": p.get("live_price"),
+            "entry_price": p.get("entry_price"),
         }
         if frac >= 0.999:
             self.positions.pop(mint, None)
@@ -1262,6 +1268,9 @@ class AutoTrader:
             row["pnl_pct"] = round(float(closed.get("pnl_pct") or 0), 2)
             row["hold_sec"] = round(float(closed.get("hold_sec") or 0), 1)
             row["reason"] = closed.get("reason") or reason
+            for key in ("entry_age_sec", "entry_bonding_pct", "entry_buyers", "entry_ratio", "entry_price", "exit_price"):
+                if closed.get(key) is not None:
+                    row[key] = closed.get(key)
         self.history.append(row)
         self.history = self.history[-100:]
 

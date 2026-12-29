@@ -851,6 +851,12 @@ def _closed_trades_public() -> List[Dict[str, Any]]:
             "pnl_pct": round(float(row.get("pnl_pct") or 0), 2),
             "hold_sec": round(float(row.get("hold_sec") or 0), 1),
             "reason": row.get("reason") or "",
+            "entry_age_sec": row.get("entry_age_sec"),
+            "entry_bonding_pct": row.get("entry_bonding_pct"),
+            "entry_buyers": row.get("entry_buyers"),
+            "entry_ratio": row.get("entry_ratio"),
+            "entry_price": row.get("entry_price"),
+            "exit_price": row.get("exit_price"),
         })
         if len(out) >= 8:
             break
@@ -1804,6 +1810,13 @@ async def auto_engine_loop() -> None:
     while True:
         await asyncio.sleep(2.0)
         auto.loop_ticks = int(getattr(auto, "loop_ticks", 0) or 0) + 1
+        now_tick = time.time()
+        prev_tick = float(getattr(auto, "last_loop_at", 0) or 0)
+        if prev_tick > 0:
+            gap = now_tick - prev_tick
+            auto.max_loop_gap_s = max(float(getattr(auto, "max_loop_gap_s", 0) or 0), gap)
+            auto.last_loop_gap_s = gap
+        auto.last_loop_at = now_tick
         try:
             auto.roll_day()
             auto.last_heartbeat = time.time()
@@ -2264,6 +2277,8 @@ async def api_health():
         "entry_checks": int(getattr(auto, "entry_checks", 0) or 0),
         "last_skip_reason": str(getattr(auto, "last_entry_reason", "") or ""),
         "loop_ticks": int(getattr(auto, "loop_ticks", 0) or 0),
+        "last_loop_gap_s": round(float(getattr(auto, "last_loop_gap_s", 0) or 0), 1),
+        "max_loop_gap_s": round(float(getattr(auto, "max_loop_gap_s", 0) or 0), 1),
         "last_loop_error": str(getattr(auto, "last_loop_error", "") or ""),
         "last_buy_block": str(getattr(auto, "last_buy_block", "") or ""),
         "sim_balance_idr": round(sol_to_idr(_sim_equity_sol(), bot.sol_usd, bot.usd_idr), 0),

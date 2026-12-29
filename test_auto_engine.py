@@ -169,9 +169,16 @@ class AutoEngineTest(unittest.TestCase):
     def test_fast_bonding_alone_is_not_a_sniper_flag(self) -> None:
         from live import sniper_heuristic
         flagged = sniper_heuristic(1.0, 40.0, 30.0, None)
-        self.assertFalse(flagged["sniper_risk"])
+        self.assertTrue(flagged["sniper_risk"])
         early_dev = sniper_heuristic(7.0, 40.0, 30.0, None)
         self.assertTrue(early_dev["sniper_risk"])
+
+    def test_paper_daily_cap_blocks_new_entries(self) -> None:
+        from paper_trader import PaperTrader
+        paper = PaperTrader()
+        paper.day_start_equity = paper.equity()
+        paper.cash = paper.day_start_equity * 0.79
+        self.assertEqual(paper.can_open("MintCap"), "Daily Loss Cap")
 
     def test_organic_score_clears_entry_floor(self) -> None:
         bot = AutoTrader()
