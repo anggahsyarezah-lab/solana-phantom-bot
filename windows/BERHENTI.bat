@@ -9,6 +9,8 @@ if exist ".venv\Scripts\python.exe" (
 ) else (
   if not exist ".data" mkdir ".data"
   echo stop> ".data\stop.flag"
+  echo off> ".data\autostart.off"
+  if exist "%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\ApexPumpSIM.lnk" del /f /q "%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\ApexPumpSIM.lnk"
   echo Lingkungan Python belum ada. Flag berhenti sudah ditulis.
 )
 echo MetaTrader tidak disentuh.

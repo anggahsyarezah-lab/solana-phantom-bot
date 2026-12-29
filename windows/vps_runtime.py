@@ -23,6 +23,8 @@ HEALTH = f"http://127.0.0.1:{PORT}/api/health"
 LOG_CAP = 2_000_000
 TUNNEL_RE = re.compile(r"https://(?!api\.)[a-z0-9-]+\.trycloudflare\.com", re.I)
 TASK_NAME = "ApexPumpSIM"
+HEALTH_FAIL_SEC = 180.0
+SCAN_EVERY_SEC = 300.0
 
 
 def _data() -> Path:
@@ -172,7 +174,8 @@ def engine_env() -> dict:
     return env
 
 
-def find_owned_all(marker: str) -> list:
+def scan_owned(marker: str) -> Optional[list]:
+    """Return matching PIDs, or None if the lookup failed or timed out."""
     found = []
     if sys.platform == "win32":
         try:
@@ -182,7 +185,7 @@ def find_owned_all(marker: str) -> list:
                 stderr=subprocess.DEVNULL, text=True, timeout=12,
             )
         except Exception:
-            return found
+            return None
         root = str(ROOT).lower()
         needle = marker.lower()
         for line in out.splitlines():
@@ -212,20 +215,54 @@ def find_owned_all(marker: str) -> list:
     return found
 
 
+def find_owned_all(marker: str) -> list:
+    found = scan_owned(marker)
+    return found or []
+
+
 def find_owned(marker: str) -> int:
     found = find_owned_all(marker)
     return found[0] if found else 0
 
 
-def start_engine() -> None:
-    existing = find_owned("server.py")
-    if existing and health_ok():
-        write_pid("engine.pid", existing)
-        return
-    if existing:
-        write_pid("engine.pid", existing)
-        stop_owned("engine.pid", "server.py")
-        time.sleep(1.0)
+def engine_alive() -> bool:
+    pid = read_pid("engine.pid")
+    return pid_alive(pid)
+
+
+def should_restart_engine(proc_alive: bool, healthy: bool, unhealthy_for: float) -> bool:
+    if not proc_alive:
+        return True
+    if healthy:
+        return False
+    return unhealthy_for >= HEALTH_FAIL_SEC
+
+
+def _pump_log(stream, path: Path) -> None:
+    try:
+        with open(path, "ab") as out:
+            while True:
+                chunk = stream.readline()
+                if not chunk:
+                    break
+                out.write(chunk)
+                out.flush()
+                try:
+                    if path.stat().st_size > LOG_CAP:
+                        out.close()
+                        rotate_log(path)
+                        out = open(path, "ab")
+                except OSError:
+                    pass
+    except Exception:
+        pass
+
+
+def start_engine() -> Optional[subprocess.Popen]:
+    if engine_alive() and health_ok():
+        return None
+    if engine_alive():
+        return None
     rotate_log(_data() / "engine.log")
     flags = 0
     if sys.platform == "win32":
@@ -234,11 +271,15 @@ def start_engine() -> None:
         [str(venv_python()), str(ROOT / "server.py")],
         cwd=str(ROOT),
         env=engine_env(),
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
         creationflags=flags,
     )
     write_pid("engine.pid", proc.pid)
+    if proc.stdout is not None:
+        import threading
+        threading.Thread(target=_pump_log, args=(proc.stdout, _data() / "engine.log"), daemon=True).start()
+    return proc
 
 
 def start_tunnel() -> None:
@@ -247,9 +288,14 @@ def start_tunnel() -> None:
         exe = ROOT / "cloudflared"
     if not exe.exists():
         return
-    existing = find_owned("cloudflared")
-    if existing:
-        write_pid("tunnel.pid", existing)
+    if pid_alive(read_pid("tunnel.pid")):
+        return
+    # A failed process scan must not be treated as "no tunnel".
+    scanned = scan_owned("cloudflared")
+    if scanned is None:
+        return
+    if scanned:
+        write_pid("tunnel.pid", scanned[0])
         return
     rotate_log(_data() / "tunnel.log")
     logf = open(_data() / "tunnel.log", "ab")
@@ -300,23 +346,46 @@ def supervise() -> int:
         return 3
     write_pid("supervisor.pid", os.getpid())
     stop_flag = _data() / "stop.flag"
+    unhealthy_since = 0.0
+    last_scan = 0.0
     try:
+        adopted = scan_owned("server.py")
+        if adopted:
+            write_pid("engine.pid", adopted[0])
+        tunnels = scan_owned("cloudflared")
+        if tunnels:
+            write_pid("tunnel.pid", tunnels[0])
         while True:
             if stop_flag.exists():
                 break
             rotate_log(_data() / "watchdog.log")
-            rotate_log(_data() / "engine.log")
-            rotate_log(_data() / "tunnel.log")
-            if not health_ok():
+            now = time.time()
+            alive = engine_alive()
+            healthy = health_ok(timeout=2.0) if alive else False
+            if healthy:
+                unhealthy_since = 0.0
+            elif alive and unhealthy_since <= 0:
+                unhealthy_since = now
+            unhealthy_for = (now - unhealthy_since) if unhealthy_since else 0.0
+            if should_restart_engine(alive, healthy, unhealthy_for):
+                if alive:
+                    write_pid("engine.pid", read_pid("engine.pid"))
+                    stop_owned("engine.pid", "server.py")
+                    time.sleep(1.0)
                 start_engine()
-            if (_data() / "tunnel.log").exists() and (_data() / "tunnel.log").stat().st_size > LOG_CAP:
-                pid = find_owned("cloudflared")
-                if pid:
-                    write_pid("tunnel.pid", pid)
-                    stop_owned("tunnel.pid", "cloudflared")
-            start_tunnel()
+                unhealthy_since = 0.0
+            if not pid_alive(read_pid("tunnel.pid")):
+                start_tunnel()
+            elif (_data() / "tunnel.log").exists() and (_data() / "tunnel.log").stat().st_size > LOG_CAP:
+                stop_owned("tunnel.pid", "cloudflared")
+                start_tunnel()
+            if now - last_scan >= SCAN_EVERY_SEC:
+                scanned = scan_owned("cloudflared")
+                if scanned:
+                    write_pid("tunnel.pid", scanned[0])
+                last_scan = now
             refresh_tunnel_link()
-            time.sleep(3.0)
+            time.sleep(10.0)
     finally:
         for marker, name in (("cloudflared", "tunnel.pid"), ("server.py", "engine.pid")):
             for pid in find_owned_all(marker):
@@ -330,9 +399,23 @@ def supervise() -> int:
     return 0
 
 
+def disable_autostart() -> None:
+    (_data() / "autostart.off").write_text("off\n", encoding="utf-8")
+    if sys.platform != "win32":
+        return
+    subprocess.run(["schtasks", "/Delete", "/TN", TASK_NAME, "/F"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    shortcut = Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup" / "ApexPumpSIM.lnk"
+    try:
+        if shortcut.exists():
+            shortcut.unlink()
+    except OSError:
+        pass
+
+
 def stop_all() -> int:
     _data()
     (_data() / "stop.flag").write_text("stop\n", encoding="utf-8")
+    disable_autostart()
     for marker, name in (
         ("cloudflared", "tunnel.pid"),
         ("server.py", "engine.pid"),
@@ -369,10 +452,14 @@ def is_admin() -> bool:
 
 
 def register_autostart() -> int:
-    """One startup entry only. Boot task when admin, otherwise logon task."""
+    """One per-user logon autostart. Do not run as SYSTEM."""
     if sys.platform != "win32":
         print("Autostart Windows dilewati di sistem ini.")
         return 0
+    try:
+        (_data() / "autostart.off").unlink()
+    except OSError:
+        pass
     startup = Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup" / "ApexPumpSIM.lnk"
     try:
         if startup.exists():
@@ -382,20 +469,18 @@ def register_autostart() -> int:
     subprocess.run(["schtasks", "/Delete", "/TN", TASK_NAME, "/F"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     launcher = str(ROOT / "MULAI_TERSEMBUNYI.vbs")
     tr = f'wscript.exe "{launcher}"'
-    if is_admin():
-        created = subprocess.run(
-            ["schtasks", "/Create", "/TN", TASK_NAME, "/SC", "ONSTART", "/RU", "SYSTEM", "/RL", "HIGHEST", "/F", "/TR", tr],
-            capture_output=True, text=True,
-        )
-        if created.returncode == 0:
-            print("Autostart: saat VPS boot, tanpa perlu login.")
-            return 0
-        print("Autostart boot gagal, memakai login Windows.")
     created = subprocess.run(
         ["schtasks", "/Create", "/TN", TASK_NAME, "/SC", "ONLOGON", "/RL", "LIMITED", "/F", "/TR", tr],
         capture_output=True, text=True,
     )
     if created.returncode == 0:
+        subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             "$t=Get-ScheduledTask -TaskName 'ApexPumpSIM' -ErrorAction SilentlyContinue;"
+             "if($t){$t.Settings.ExecutionTimeLimit='PT0S'; $t.Settings.DisallowStartIfOnBatteries=$false;"
+             "Set-ScheduledTask -InputObject $t | Out-Null}"],
+            capture_output=True, text=True,
+        )
         print("Autostart: setelah login Windows.")
         return 0
     # Some locked-down accounts cannot create scheduled tasks. One Startup shortcut is the fallback.

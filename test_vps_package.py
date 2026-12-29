@@ -47,6 +47,17 @@ class VpsPackageTest(unittest.TestCase):
         self.assertEqual(bot.sim_start_sol_idr, rate)
         self.assertEqual(bot.sim_start_bankroll_sol, bankroll)
 
+    def test_engine_restart_waits_for_sustained_health_failure(self) -> None:
+        import importlib.util
+        path = __import__("pathlib").Path(__file__).resolve().parent / "windows" / "vps_runtime.py"
+        spec = importlib.util.spec_from_file_location("vps_runtime_restart", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        self.assertFalse(mod.should_restart_engine(True, False, 2.0))
+        self.assertFalse(mod.should_restart_engine(True, True, 999.0))
+        self.assertTrue(mod.should_restart_engine(False, False, 0.0))
+        self.assertTrue(mod.should_restart_engine(True, False, 180.0))
+
     def test_tunnel_parser_ignores_api_host(self) -> None:
         import importlib.util
         path = __import__("pathlib").Path(__file__).resolve().parent / "windows" / "vps_runtime.py"
