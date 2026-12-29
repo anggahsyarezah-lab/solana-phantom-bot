@@ -14,6 +14,7 @@ from collections import deque
 from typing import Any, Callable, Deque, Dict, List, Optional, Set
 
 from live import utc_day
+from vps_lock import vps_sim_locked
 
 
 def day_utc7(now: Optional[float] = None) -> str:
@@ -406,6 +407,8 @@ def clamp_auto_config(data: Dict[str, Any], current: Optional[Dict[str, Any]] = 
 
 def load_burner_keypair():
     """Return a solders Keypair or None. Never raises the secret value."""
+    if vps_sim_locked():
+        return None
     raw = (os.environ.get("BOT_BURNER_PRIVATE_KEY") or "").strip()
     if not raw:
         return None
@@ -529,6 +532,10 @@ class AutoTrader:
         self.ledgers = {"sim": new_ledger("sim"), "live": new_ledger("live")}
         self.sim_balance = SIM_START_SOL
         self.sim_idr_epoch = SIM_IDR_EPOCH
+        self.sim_start_sol_usd = 0.0
+        self.sim_start_usd_idr = 0.0
+        self.sim_start_sol_idr = 0.0
+        self.sim_start_bankroll_sol = 0.0
         self.fees_paid = 0.0
         self.gross_win = 0.0
         self.gross_loss = 0.0
@@ -641,6 +648,8 @@ class AutoTrader:
     def switch_mode(self, mode: str) -> None:
         if mode not in ("sim", "live"):
             raise ValueError("mode must be sim or live")
+        if mode == "live" and vps_sim_locked():
+            raise ValueError("LIVE trading is disabled on this VPS package")
         self.ledgers[self.execution_mode] = self._ledger_snapshot()
         self.execution_mode = mode
         self._load_ledger(mode)
@@ -687,7 +696,48 @@ class AutoTrader:
         self.ledgers["sim"]["balance"] = start
         self.ledgers["sim"]["peak_equity"] = start
         self.ledgers["sim"]["day_start_balance"] = start
+        self.sim_start_bankroll_sol = start
         return True
+
+    def lock_sim_fx(self, sol_usd: float, usd_idr: float) -> bool:
+        """Remember the SOL/IDR rate used when this SIM ledger started."""
+        if float(self.sim_start_sol_idr or 0) > 0:
+            if not self.history and not self.positions:
+                self.sim_start_bankroll_sol = float(self.sim_balance or 0)
+            return False
+        sol = float(sol_usd or 0)
+        fx = float(usd_idr or 0)
+        if sol <= 0 or fx <= 0:
+            return False
+        self.sim_start_sol_usd = sol
+        self.sim_start_usd_idr = fx
+        self.sim_start_sol_idr = sol * fx
+        if not self.history and not self.positions:
+            self.sim_start_bankroll_sol = float(self.sim_balance or 0)
+        elif not self.sim_start_bankroll_sol:
+            self.sim_start_bankroll_sol = sim_start_sol(sol, fx)
+        return True
+
+    def sim_pnl_split(self, equity_sol: float, sol_usd: float, usd_idr: float) -> Dict[str, float]:
+        start_rate = float(self.sim_start_sol_idr or 0)
+        start_sol = float(self.sim_start_bankroll_sol or 0)
+        now_rate = max(0.0, float(sol_usd or 0) * float(usd_idr or 0))
+        equity = float(equity_sol or 0)
+        if start_rate <= 0 or start_sol <= 0:
+            return {
+                "trading_pnl_idr": 0.0,
+                "fx_pnl_idr": 0.0,
+                "start_sol_idr": start_rate,
+                "start_bankroll_sol": start_sol,
+            }
+        trading = (equity - start_sol) * start_rate
+        fx = equity * (now_rate - start_rate)
+        return {
+            "trading_pnl_idr": trading,
+            "fx_pnl_idr": fx,
+            "start_sol_idr": start_rate,
+            "start_bankroll_sol": start_sol,
+        }
 
     def reset_sim(self, start_sol: Optional[float] = None) -> None:
         start = float(start_sol or SIM_START_SOL)
@@ -697,6 +747,10 @@ class AutoTrader:
         fresh["day_start_balance"] = start
         self.ledgers["sim"] = fresh
         self.sim_idr_epoch = SIM_IDR_EPOCH
+        self.sim_start_sol_usd = 0.0
+        self.sim_start_usd_idr = 0.0
+        self.sim_start_sol_idr = 0.0
+        self.sim_start_bankroll_sol = start
         if self.execution_mode == "sim":
             self._load_ledger("sim")
             self.running = False
@@ -843,6 +897,10 @@ class AutoTrader:
             "learn_buckets": self.learn_buckets,
             "aggression": self.aggression,
             "sim_idr_epoch": int(self.sim_idr_epoch or 0),
+            "sim_start_sol_usd": float(self.sim_start_sol_usd or 0),
+            "sim_start_usd_idr": float(self.sim_start_usd_idr or 0),
+            "sim_start_sol_idr": float(self.sim_start_sol_idr or 0),
+            "sim_start_bankroll_sol": float(self.sim_start_bankroll_sol or 0),
             "owner_label": self.owner_label,
             "equity_curve": self.equity_curve[-80:],
             "fill_log": self.fill_log[-40:],
@@ -897,6 +955,10 @@ class AutoTrader:
         profile = str(payload.get("aggression") or "aggressive")
         self.aggression = profile if profile in ("aggressive", "balanced") else "aggressive"
         self.sim_idr_epoch = int(payload.get("sim_idr_epoch") or 0)
+        self.sim_start_sol_usd = float(payload.get("sim_start_sol_usd") or 0)
+        self.sim_start_usd_idr = float(payload.get("sim_start_usd_idr") or 0)
+        self.sim_start_sol_idr = float(payload.get("sim_start_sol_idr") or 0)
+        self.sim_start_bankroll_sol = float(payload.get("sim_start_bankroll_sol") or 0)
         self.owner_label = str(payload.get("owner_label") or "")[:32]
         curve = payload.get("equity_curve") or []
         self.equity_curve = [float(x) for x in curve[-80:]] if isinstance(curve, list) else []
@@ -922,6 +984,8 @@ class AutoTrader:
             self.ledgers = {"sim": new_ledger("sim"), "live": live}
         mode = str(payload.get("execution_mode") or "sim")
         self.execution_mode = mode if mode in ("sim", "live") else "sim"
+        if vps_sim_locked():
+            self.execution_mode = "sim"
         self._load_ledger(self.execution_mode)
         self.running = False
 
@@ -1126,6 +1190,7 @@ class AutoTrader:
             "entry_age_sec": None, "entry_bonding_pct": None, "entry_buyers": None, "entry_ratio": None,
             "entry_price": price, "live_price": price, "peak_price": price,
             "pnl_pct": 0.0, "peak_pnl_pct": 0.0, "opened_at": time.time(),
+            "last_price_at": time.time(), "price_updates": 0,
             "partial_tp_done": False, "second_tp_done": False, "be_armed": False,
             "entry_reason": f"skor lolos, traction {traction_score({'trade_samples': 0}):.0f}, regime {self.regime}",
         }
@@ -1138,6 +1203,8 @@ class AutoTrader:
             return
         p["live_price"] = price
         p["peak_price"] = max(float(p.get("peak_price") or price), price)
+        p["last_price_at"] = time.time()
+        p["price_updates"] = int(p.get("price_updates") or 0) + 1
         entry = float(p["entry_price"] or price)
         p["pnl_pct"] = (price / entry - 1.0) * 100.0
         p["peak_pnl_pct"] = (p["peak_price"] / entry - 1.0) * 100.0
