@@ -703,7 +703,9 @@ function applyState(d){
     if (!auto.sim_start_idr && Number(auto.sim_balance || 0) < 2) equityIdr = startIdr;
     $("bigBal").innerHTML = fmtIdr(equityIdr || startIdr);
     const pnl = equityIdr - startIdr;
-    $("pnlLine").innerHTML = '<span class="'+(pnl>=0?"green":"red")+'">'+fmtIdrSigned(pnl)+' • '+(startIdr ? (equityIdr / startIdr) : 1).toFixed(2)+'x</span>';
+    const tradePnl = auto.sim_trading_pnl_idr != null ? Number(auto.sim_trading_pnl_idr) : pnl;
+    const fxPnl = auto.sim_fx_pnl_idr != null ? Number(auto.sim_fx_pnl_idr) : 0;
+    $("pnlLine").innerHTML = '<span class="'+(tradePnl>=0?"green":"red")+'">Trading '+fmtIdrSigned(tradePnl)+'</span> <span class="muted">• Kurs SOL '+fmtIdrSigned(fxPnl)+'</span>';
   } else {
     const ph = state.phantom;
     if (ph.pubkey){
@@ -735,6 +737,7 @@ function applyState(d){
   $("stTrades").textContent = autoOn ? (ledger.sim_trades || 0) : (s.trades||0);
   paintAutoBtn(!!((d.auto||{}).running), d.feed_source === "RECONNECTING");
   paintModeBanner(((d.auto||{}).execution_mode) || "sim");
+  if ((d.auto || {}).sim_locked && $("modeLive")) $("modeLive").style.display = "none";
   paintPreflight(((d.auto||{}).preflight) || null, d);
   paintClosedTrades(d);
   const ready = ((d.auto||{}).readiness)||{};

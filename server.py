@@ -86,6 +86,7 @@ from auto_trader import (
     sol_to_idr,
 )
 from paper_trader import PaperSettings, PaperTrader
+from vps_lock import vps_sim_locked
 
 try:
     import websockets
@@ -96,6 +97,17 @@ BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("apexpump")
+if vps_sim_locked():
+    try:
+        from logging.handlers import RotatingFileHandler
+        _log_dir = BASE_DIR / ".data"
+        _log_dir.mkdir(parents=True, exist_ok=True)
+        _handler = RotatingFileHandler(_log_dir / "engine.log", maxBytes=2_000_000, backupCount=2, encoding="utf-8")
+        _handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+        for _name in ("", "uvicorn", "uvicorn.error", "apexpump"):
+            logging.getLogger(_name).addHandler(_handler)
+    except Exception:
+        pass
 
 LAMPORTS = 1_000_000_000.0
 TOKEN_DECIMALS = 1_000_000.0
@@ -396,6 +408,7 @@ class Bot:
         held: Set[str] = set()
         for sess in self.wallets.values():
             held.update(sess.paper.positions)
+        held.update(getattr(auto, "positions", {}) or {})
         return held
 
     def event(self, kind: str, text: str) -> None:
@@ -515,8 +528,9 @@ class Bot:
         self.order.appendleft(t.mint)
         self.last_new_token = now
         if len(self.tokens) > 1500:
+            held = self.held_mints()
             for k in list(self.tokens.keys())[:500]:
-                if k not in self.held_mints() and k != self.active_mint:
+                if k not in held and k != self.active_mint:
                     self.tokens.pop(k, None)
         if self.filters.s.goplus_enabled and feed == FEED_LIVE:
             try:
@@ -593,7 +607,11 @@ class Bot:
     def handle_price(self, mint: str, price_sol: float, complete: bool = False,
                      bonding_pct: Optional[float] = None) -> None:
         info = self.tokens.get(mint)
-        if info is None or price_sol <= 0:
+        if price_sol <= 0:
+            return
+        if info is None:
+            if mint in auto.positions:
+                auto.mark_price(mint, price_sol)
             return
         if info.get("price_sol", 0) > 0:
             ratio = price_sol / info["price_sol"]
@@ -638,6 +656,8 @@ class Bot:
                 sess.filters.count_final(mint, row)
         if row["verdict"] in ("WAITING", "PASSED") or mint in self.held_mints():
             self._reevaluate(mint)
+        if mint in auto.positions:
+            auto.mark_price(mint, price_sol)
         trade = self.paper.on_price(mint, price_sol, complete=complete)
         if trade:
             self.on_closed(trade, None)
@@ -766,6 +786,8 @@ class Bot:
                 "sim_start_idr": SIM_START_IDR,
                 "sim_equity_idr": round(sol_to_idr(_sim_equity_sol(), self.sol_usd, self.usd_idr), 0),
                 "sim_realized_idr": round(sol_to_idr(_sim_realized_sol(), self.sol_usd, self.usd_idr), 0),
+                "sim_locked": bool(vps_sim_locked()),
+                **_sim_fx_public(),
                 "sim_trades": int(auto.sim_trade_count()),
                 "analyzed_count": int(self.filters.scanned),
                 "rejected_count": int(self.filters.rejected),
@@ -953,6 +975,15 @@ def _sim_realized_sol() -> float:
     return sum(float(row.get("pnl_sol") or 0) for row in history if row.get("side") == "sell")
 
 
+def _sim_fx_public() -> Dict[str, Any]:
+    split = auto.sim_pnl_split(_sim_equity_sol(), bot.sol_usd, bot.usd_idr)
+    return {
+        "sim_start_sol_idr": round(float(split.get("start_sol_idr") or 0), 2),
+        "sim_trading_pnl_idr": round(float(split.get("trading_pnl_idr") or 0), 0),
+        "sim_fx_pnl_idr": round(float(split.get("fx_pnl_idr") or 0), 0),
+    }
+
+
 def _sim_equity_sol() -> float:
     if auto.execution_mode == "sim":
         cash = float(auto.sim_balance)
@@ -1006,7 +1037,35 @@ async def sol_price_loop() -> None:
                 continue
         if auto.execution_mode == "sim" and not auto.history and not auto.positions:
             auto.retarget_untouched_sim(sim_start_sol(bot.sol_usd, bot.usd_idr))
+        auto.lock_sim_fx(bot.sol_usd, bot.usd_idr)
         await asyncio.sleep(120 if ok else 30)
+
+
+async def open_position_price_loop() -> None:
+    """Keep a backup quote on open SIM positions if the curve poll goes quiet."""
+    while True:
+        await asyncio.sleep(5.0)
+        mints = list(auto.positions.keys())
+        if not mints:
+            continue
+        now = time.time()
+        stale = [m for m in mints if now - float((auto.positions.get(m) or {}).get("last_price_at") or 0) > 8.0]
+        for mint in stale[:4]:
+            try:
+                data = await asyncio.to_thread(
+                    _http_json, "https://api.dexscreener.com/latest/dex/tokens/" + mint, None, 6.0
+                )
+            except Exception:
+                continue
+            pairs = [p for p in (data or {}).get("pairs") or [] if p.get("chainId") == "solana"]
+            px = 0.0
+            for pair in pairs:
+                px = float(pair.get("priceNative") or 0)
+                if px > 0:
+                    break
+            if px > 0:
+                async with bot.lock:
+                    bot.handle_price(mint, px)
 
 
 # ============================================================ GoPlus worker
@@ -1295,10 +1354,16 @@ async def rpc_poll_loop() -> None:
                 if m not in held and now > bot.watch[m]["until"]:
                     bot.watch.pop(m, None)
             for m in held:
-                if m not in bot.watch:
-                    curve = bot.tokens.get(m, {}).get("bonding_curve_key")
+                curve = (bot.tokens.get(m) or {}).get("bonding_curve_key") or bonding_curve_pda(m)
+                watched = bot.watch.get(m)
+                if watched is None:
                     if curve:
                         bot.watch[m] = {"curve": curve, "until": now + 3600, "kind": "pos"}
+                else:
+                    if curve and not watched.get("curve"):
+                        watched["curve"] = curve
+                    watched["until"] = max(float(watched.get("until") or 0), now + 3600)
+                    watched["kind"] = "pos"
             for mint, info in bot.tokens.items():
                 if ((info.get("row") or {}).get("verdict") != "PASSED"):
                     continue
@@ -1512,6 +1577,33 @@ async def _burner_sol() -> float:
 
 
 PERSIST_OK = True
+
+
+def _write_heartbeat() -> None:
+    try:
+        folder = BASE_DIR / ".data"
+        folder.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "t": time.time(),
+            "loop_ticks": int(getattr(auto, "loop_ticks", 0) or 0),
+            "feed_source": bot.feed_source,
+            "feed_live": bool(bot.feed_live),
+            "open_positions": len(auto.positions),
+            "positions": [
+                {
+                    "symbol": p.get("symbol"),
+                    "live_price": p.get("live_price"),
+                    "entry_price": p.get("entry_price"),
+                    "price_updates": int(p.get("price_updates") or 0),
+                    "last_price_at": p.get("last_price_at"),
+                    "price_stale": bool(p.get("price_stale")),
+                }
+                for p in auto.positions.values()
+            ],
+        }
+        (folder / "heartbeat.json").write_text(json.dumps(payload), encoding="utf-8")
+    except Exception:
+        pass
 
 
 def persist_auto() -> None:
@@ -1757,6 +1849,9 @@ async def fill_pending_sim() -> None:
     auto.positions[mint]["score"] = float(pending.get("score") or 0)
     auto.record_trade("buy", mint, str(pending.get("symbol") or "?"), "", amount, "sim entry")
     auto.event("tx", f"SIM beli ${pending.get('symbol')} {amount:.4f} SOL setelah latensi 1 detik")
+    curve = (bot.tokens.get(mint) or {}).get("bonding_curve_key") or bonding_curve_pda(mint)
+    if curve:
+        bot.watch[mint] = {"curve": curve, "until": time.time() + 3600, "kind": "pos"}
     auto.pending_sim = None
 
 
@@ -1770,8 +1865,13 @@ async def manage_open_positions() -> None:
     for mint, pos in list(auto.positions.items()):
         info = bot.tokens.get(mint)
         price = float((info or {}).get("price_sol") or pos.get("live_price") or 0)
-        if price > 0:
+        last_at = float(pos.get("last_price_at") or 0)
+        if price > 0 and info and float(info.get("price_sol") or 0) > 0:
             auto.mark_price(mint, price)
+        elif price > 0 and (time.time() - last_at) > 8.0:
+            pos["price_stale"] = True
+        if info and float(info.get("price_sol") or 0) > 0:
+            pos["price_stale"] = (time.time() - float(pos.get("last_price_at") or 0)) > 12.0
         row = (info or {}).get("row") or {}
         buys = float(row.get("buys") or 0)
         sells = float(row.get("sells") or 0)
@@ -1810,6 +1910,7 @@ async def auto_engine_loop() -> None:
     while True:
         await asyncio.sleep(2.0)
         auto.loop_ticks = int(getattr(auto, "loop_ticks", 0) or 0) + 1
+        _write_heartbeat()
         now_tick = time.time()
         prev_tick = float(getattr(auto, "last_loop_at", 0) or 0)
         if prev_tick > 0:
@@ -1973,6 +2074,13 @@ async def auto_engine_loop() -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     bot.event("feed", "ApexPump started (SIM paper trading; Phantom swaps are signed only in Phantom)")
+    if vps_sim_locked():
+        try:
+            folder = BASE_DIR / ".data"
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / "engine.pid").write_text(str(os.getpid()), encoding="utf-8")
+        except Exception:
+            pass
     try:
         import auth_store
         auth_store.delete_meta("session_secret")
@@ -2015,6 +2123,25 @@ async def lifespan(app: FastAPI):
             pass
         if auto.rebase_sim_bankroll(sim_start_sol(bot.sol_usd, bot.usd_idr)):
             auto.event("ctrl", "SIM sekarang memakai saldo Rp 83.000.000")
+        if auto.execution_mode == "sim" and not auto.history and not auto.positions:
+            auto.retarget_untouched_sim(sim_start_sol(bot.sol_usd, bot.usd_idr))
+        auto.lock_sim_fx(bot.sol_usd, bot.usd_idr)
+        locked_fx = (
+            float(auto.sim_start_sol_usd or 0),
+            float(auto.sim_start_usd_idr or 0),
+            float(auto.sim_start_sol_idr or 0),
+            float(auto.sim_start_bankroll_sol or 0),
+        )
+        if vps_sim_locked():
+            auto.execution_mode = "sim"
+            auto._load_ledger("sim")
+            if locked_fx[2] > 0:
+                auto.sim_start_sol_usd, auto.sim_start_usd_idr, auto.sim_start_sol_idr, auto.sim_start_bankroll_sol = locked_fx
+            auto.desired_running = True
+            auto.running = True
+            if not auto.started_at:
+                auto.started_at = time.time()
+            auto.event("ctrl", "SIM VPS dimulai otomatis. LIVE terkunci.")
         if isinstance(payload, dict):
             bot.paper.import_state(payload.get("paper_state"))
             bot.filters.import_stats(payload.get("filter_stats"))
@@ -2044,6 +2171,7 @@ async def lifespan(app: FastAPI):
         asyncio.create_task(live_feed_loop()),
         asyncio.create_task(live_http_fallback_loop()),
         asyncio.create_task(rpc_poll_loop()),
+        asyncio.create_task(open_position_price_loop()),
         asyncio.create_task(sol_price_loop()),
         asyncio.create_task(goplus_worker()),
         asyncio.create_task(holder_worker()),
@@ -2284,7 +2412,18 @@ async def api_health():
         "sim_balance_idr": round(sol_to_idr(_sim_equity_sol(), bot.sol_usd, bot.usd_idr), 0),
         "sim_currency": "IDR",
         "persist_ok": bool(PERSIST_OK),
+        "sim_locked": bool(vps_sim_locked()),
         "uptime_s": int(time.time() - SERVER_STARTED),
+        "position_prices": [
+            {
+                "symbol": p.get("symbol"),
+                "entry_price": p.get("entry_price"),
+                "live_price": p.get("live_price"),
+                "price_updates": int(p.get("price_updates") or 0),
+                "price_age_s": round(time.time() - float(p.get("last_price_at") or 0), 1) if p.get("last_price_at") else None,
+            }
+            for p in auto.positions.values()
+        ],
     }
 
 
@@ -3172,6 +3311,8 @@ async def api_auto_mode(request: Request):
     mode = str(body.get("mode") or "")
     if mode not in ("sim", "live"):
         return JSONResponse({"ok": False, "error": "mode must be sim or live"}, status_code=400)
+    if mode == "live" and vps_sim_locked():
+        return JSONResponse({"ok": False, "error": "LIVE trading is disabled on this VPS package"}, status_code=403)
     if mode == "live":
         if not body.get("confirm"):
             return JSONResponse({"ok": False, "error": "live mode requires explicit confirmation"}, status_code=400)
@@ -3281,6 +3422,8 @@ async def api_auto_withdraw(request: Request):
         return limited
     if not _csrf_ok(request):
         return JSONResponse({"ok": False, "error": "cross-site request blocked"}, status_code=403)
+    if vps_sim_locked():
+        return JSONResponse({"ok": False, "error": "withdraw is disabled on this VPS package"}, status_code=403)
     body = await _json_body(request)
     if any(k in body for k in ("destination", "to", "address", "owner", "privateKey", "secretKey", "seed")):
         return JSONResponse({"ok": False, "error": "withdraw destination is fixed to the owner wallet"}, status_code=400)
@@ -3336,5 +3479,8 @@ async def ws_endpoint(ws: WebSocket):
 
 
 if __name__ == "__main__":
+    import sys
     import uvicorn
+    if sys.platform == "win32":
+        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
     uvicorn.run(app, host=HOST, port=PORT, log_level="info")
