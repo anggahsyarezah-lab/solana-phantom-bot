@@ -38,6 +38,25 @@ class VpsPackageTest(unittest.TestCase):
         self.assertAlmostEqual(split2["trading_pnl_idr"], -1_600_000.0, delta=2.0)
         self.assertAlmostEqual(split2["fx_pnl_idr"], 0.0, delta=2.0)
 
+    def test_locked_fx_survives_load_ledger(self) -> None:
+        bot = AutoTrader()
+        self.assertTrue(bot.lock_sim_fx(59.5, 18460.0))
+        rate = bot.sim_start_sol_idr
+        bankroll = bot.sim_start_bankroll_sol
+        bot._load_ledger("sim")
+        self.assertEqual(bot.sim_start_sol_idr, rate)
+        self.assertEqual(bot.sim_start_bankroll_sol, bankroll)
+
+    def test_tunnel_parser_ignores_api_host(self) -> None:
+        import importlib.util
+        path = __import__("pathlib").Path(__file__).resolve().parent / "windows" / "vps_runtime.py"
+        spec = importlib.util.spec_from_file_location("vps_runtime", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        text = "failed https://api.trycloudflare.com/tunnel\nready https://abcd-efgh.trycloudflare.com\n"
+        self.assertEqual(mod.parse_tunnel_url(text), "https://abcd-efgh.trycloudflare.com")
+        self.assertEqual(mod.parse_tunnel_url("https://api.trycloudflare.com only"), "")
+
     def test_open_auto_position_is_watched_and_marked(self) -> None:
         import server
         mint = "So11111111111111111111111111111111111111112"

@@ -97,6 +97,17 @@ BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("apexpump")
+if vps_sim_locked():
+    try:
+        from logging.handlers import RotatingFileHandler
+        _log_dir = BASE_DIR / ".data"
+        _log_dir.mkdir(parents=True, exist_ok=True)
+        _handler = RotatingFileHandler(_log_dir / "engine.log", maxBytes=2_000_000, backupCount=2, encoding="utf-8")
+        _handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+        for _name in ("", "uvicorn", "uvicorn.error", "apexpump"):
+            logging.getLogger(_name).addHandler(_handler)
+    except Exception:
+        pass
 
 LAMPORTS = 1_000_000_000.0
 TOKEN_DECIMALS = 1_000_000.0
@@ -2115,9 +2126,17 @@ async def lifespan(app: FastAPI):
         if auto.execution_mode == "sim" and not auto.history and not auto.positions:
             auto.retarget_untouched_sim(sim_start_sol(bot.sol_usd, bot.usd_idr))
         auto.lock_sim_fx(bot.sol_usd, bot.usd_idr)
+        locked_fx = (
+            float(auto.sim_start_sol_usd or 0),
+            float(auto.sim_start_usd_idr or 0),
+            float(auto.sim_start_sol_idr or 0),
+            float(auto.sim_start_bankroll_sol or 0),
+        )
         if vps_sim_locked():
             auto.execution_mode = "sim"
             auto._load_ledger("sim")
+            if locked_fx[2] > 0:
+                auto.sim_start_sol_usd, auto.sim_start_usd_idr, auto.sim_start_sol_idr, auto.sim_start_bankroll_sol = locked_fx
             auto.desired_running = True
             auto.running = True
             if not auto.started_at:

@@ -4,19 +4,19 @@ ApexPump SIM - VPS Windows
 Ini paket SIMULASI. Tidak memakai uang asli, private key, atau seed phrase.
 MetaTrader 5 tidak diubah.
 
-Cara pasang (3-5 langkah)
+Cara pasang
 1. Salin folder hasil unzip ke VPS, misalnya Desktop\ApexPump.
-2. Klik dua kali PASANG_DAN_JALANKAN.bat. Tunggu sampai selesai.
-3. Di VPS, buka http://127.0.0.1:8083 untuk melihat dashboard.
-4. Untuk HP Android, klik LIHAT_TAUTAN_HP.bat, lalu buka tautan https di Chrome HP.
-5. Biarkan VPS menyala. Kalau VPS restart, login Windows lagi supaya mesin SIM hidup otomatis.
+2. Klik dua kali PASANG_DAN_JALANKAN.bat. Tunggu sampai health check berhasil.
+3. Jika tautan HP muncul, tempel di Chrome HP. Tautan juga disalin jika bisa.
+4. Kalau tautan belum ada, buka LIHAT_TAUTAN_HP.bat atau http://127.0.0.1:8083 di VPS.
+5. Biarkan VPS menyala. Jika pemasang punya hak admin, mesin hidup lagi saat boot.
 
 Berhenti: klik BERHENTI.bat
 Jalan lagi: klik PASANG_DAN_JALANKAN.bat
 
 Catatan
+- Hanya satu mesin, satu watchdog, dan satu tunnel yang dijalankan.
 - Dashboard HP hanya untuk melihat hasil. Tombol kontrol tetap minta login pemilik.
 - Jangan bagikan tautan trycloudflare.com.
 - Saldo awal SIM Rp 83.000.000. Hasil trading dan gerak harga SOL dicatat terpisah.
 - LIVE trading dikunci dan tidak bisa dinyalakan dari paket ini.
-- Perkiraan pemakaian: sekitar 150-300 MB RAM dan CPU ringan. Jangan tutup prosesnya.
