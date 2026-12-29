@@ -73,6 +73,16 @@ def process_command(pid: int) -> str:
 def pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, int(pid))
+            if handle:
+                ctypes.windll.kernel32.CloseHandle(handle)
+                return True
+            return False
+        except Exception:
+            return False
     try:
         os.kill(pid, 0)
         return True
@@ -162,22 +172,23 @@ def engine_env() -> dict:
     return env
 
 
-def find_owned(marker: str) -> int:
+def find_owned_all(marker: str) -> list:
+    found = []
     if sys.platform == "win32":
         try:
             out = subprocess.check_output(
                 ["powershell", "-NoProfile", "-Command",
-                 "Get-CimInstance Win32_Process | ForEach-Object { '{0}`t{1}' -f $_.ProcessId, $_.CommandLine }"],
+                 "Get-CimInstance Win32_Process | ForEach-Object { '{0}|||{1}' -f $_.ProcessId, $_.CommandLine }"],
                 stderr=subprocess.DEVNULL, text=True, timeout=12,
             )
         except Exception:
-            return 0
+            return found
         root = str(ROOT).lower()
         needle = marker.lower()
         for line in out.splitlines():
-            if "\t" not in line:
+            if "|||" not in line:
                 continue
-            pid_s, cmd = line.split("\t", 1)
+            pid_s, cmd = line.split("|||", 1)
             low = (cmd or "").lower()
             if root in low and needle in low:
                 try:
@@ -185,8 +196,8 @@ def find_owned(marker: str) -> int:
                 except ValueError:
                     continue
                 if pid != os.getpid():
-                    return pid
-        return 0
+                    found.append(pid)
+        return found
     proc = Path("/proc")
     root = str(ROOT)
     for entry in proc.iterdir():
@@ -197,8 +208,13 @@ def find_owned(marker: str) -> int:
             continue
         cmd = process_command(pid)
         if root in cmd and marker in cmd:
-            return pid
-    return 0
+            found.append(pid)
+    return found
+
+
+def find_owned(marker: str) -> int:
+    found = find_owned_all(marker)
+    return found[0] if found else 0
 
 
 def start_engine() -> None:
@@ -302,8 +318,10 @@ def supervise() -> int:
             refresh_tunnel_link()
             time.sleep(3.0)
     finally:
-        stop_owned("tunnel.pid", "cloudflared")
-        stop_owned("engine.pid", "server.py")
+        for marker, name in (("cloudflared", "tunnel.pid"), ("server.py", "engine.pid")):
+            for pid in find_owned_all(marker):
+                write_pid(name, pid)
+                stop_owned(name, marker)
         try:
             if read_pid("supervisor.pid") == os.getpid():
                 (_data() / "supervisor.pid").unlink()
@@ -321,8 +339,7 @@ def stop_all() -> int:
         ("vps_runtime.py", "supervisor.pid"),
         ("jalankan_mesin.bat", "watchdog.pid"),
     ):
-        pid = find_owned(marker)
-        if pid:
+        for pid in find_owned_all(marker):
             write_pid(name, pid)
             stop_owned(name, marker)
     print("Mesin paket ini dihentikan.")
@@ -378,11 +395,30 @@ def register_autostart() -> int:
         ["schtasks", "/Create", "/TN", TASK_NAME, "/SC", "ONLOGON", "/RL", "LIMITED", "/F", "/TR", tr],
         capture_output=True, text=True,
     )
-    if created.returncode != 0:
-        print("Gagal mendaftarkan autostart.")
-        return 1
-    print("Autostart: setelah login Windows.")
-    return 0
+    if created.returncode == 0:
+        print("Autostart: setelah login Windows.")
+        return 0
+    # Some locked-down accounts cannot create scheduled tasks. One Startup shortcut is the fallback.
+    try:
+        startup_dir = Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
+        startup_dir.mkdir(parents=True, exist_ok=True)
+        shortcut = startup_dir / "ApexPumpSIM.lnk"
+        subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             "$s=(New-Object -ComObject WScript.Shell).CreateShortcut('" + str(shortcut).replace("'", "''") + "');"
+             "$s.TargetPath='wscript.exe';"
+             "$s.Arguments='\"" + launcher.replace("'", "''") + "\"';"
+             "$s.WorkingDirectory='" + str(ROOT).replace("'", "''") + "';"
+             "$s.Save()"],
+            check=False,
+        )
+        if shortcut.exists():
+            print("Autostart: shortcut login Windows.")
+            return 0
+    except Exception:
+        pass
+    print("Gagal mendaftarkan autostart.")
+    return 1
 
 
 def main(argv: list[str]) -> int:
